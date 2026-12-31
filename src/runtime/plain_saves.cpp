@@ -25,10 +25,16 @@
 #if defined(TW05_PLAIN_SAVES)
 
 #include <SDL3/SDL.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -50,6 +56,7 @@ using Bytes = std::vector<uint8_t>;
 
 bool tw_save_intact(const uint8_t *data, size_t size);   // save_sign.cpp
 extern "C" void (*g_xbox_file_hook)(const char *host_path, int removed);   // kernel_file.c
+extern "C" void (*g_xbox_exit_hook)(void);   // kernel_hal.c: the title's own way out
 
 namespace {
 
@@ -67,6 +74,24 @@ std::set<fs::path> g_backed_up;       // this session
 std::map<fs::path, fs::path> g_plain; // a file in the scratch folder -> the player's
 std::set<fs::path> g_waiting;         // written before its name was known
 
+#if defined(_WIN32)
+int pid_now() { return static_cast<int>(GetCurrentProcessId()); }
+bool pid_gone(int pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER;
+    DWORD code = 0;
+    const bool gone = GetExitCodeProcess(h, &code) && code != STILL_ACTIVE;
+    CloseHandle(h);
+    return gone;
+}
+#else
+int pid_now() { return static_cast<int>(getpid()); }
+bool pid_gone(int pid) { return kill(pid, 0) != 0 && errno == ESRCH; }
+#endif
+
+// For the log: a path as text.
+std::string ps(const fs::path &p) { return p.string(); }
+
 bool read(const fs::path &p, Bytes &out) {
     std::ifstream f(p, std::ios::binary);
     if (!f) return false;
@@ -79,6 +104,20 @@ bool write(const fs::path &p, const Bytes &d) {
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
     const fs::path tmp = p.parent_path() / ("." + p.filename().string() + ".new");
+#if defined(_WIN32)
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    size_t at = 0;
+    while (at < d.size()) {
+        DWORD n = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(d.size() - at, 1u << 30));
+        if (!WriteFile(h, d.data() + at, want, &n, nullptr) || n == 0) break;
+        at += n;
+    }
+    bool ok = at == d.size() && FlushFileBuffers(h);
+    ok = CloseHandle(h) && ok;
+    if (ok && !MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ok = false;
+#else
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
     size_t at = 0;
@@ -91,6 +130,7 @@ bool write(const fs::path &p, const Bytes &d) {
     bool ok = at == d.size() && ::fsync(fd) == 0;
     ok = ::close(fd) == 0 && ok;
     if (ok) fs::rename(tmp, p, ec);
+#endif
     if (!ok || ec) {
         std::error_code e2;
         fs::remove(tmp, e2);
@@ -259,14 +299,14 @@ void put(const fs::path &file) {
     if (there && have == d) return;
     // Between two writes of one save it does not add up; the last one does.
     if (to.extension() == ".sav" && there && !tw_save_intact(d.data(), d.size()) && tw_save_intact(have.data(), have.size())) {
-        std::printf("[SAVE] %s is not complete yet\n", to.filename().c_str());
+        std::fprintf(stderr, "[SAVE] %s is not complete yet\n", ps(to.filename()).c_str());
         return;
     }
     // A drive that went away must not come back as a new folder under its name.
     const bool folder = fs::is_directory(g_folder, ec);
     if (folder) back_up(to, false);
     if (folder && write(to, d)) {
-        std::printf("[SAVE] saved %s\n", to.string().c_str());
+        std::fprintf(stderr, "[SAVE] saved %s\n", to.string().c_str());
         return;
     }
     const fs::path copy = g_local / "backups" / (to.stem().string() + " not saved " + stamp() + ".sav");
@@ -278,8 +318,12 @@ void put(const fs::path &file) {
 void file_hook(const char *path, int removed) {
     std::lock_guard lk(g_mu);
     if (g_scratch.empty()) return;
+#if defined(_WIN32)
+    const fs::path p = fs::path(reinterpret_cast<const char8_t *>(path)).lexically_normal();
+#else
     const fs::path p(path);
-    const std::string s = p.string(), root = g_scratch.string() + "/";
+#endif
+    const std::string s = p.string(), root = (g_scratch / "").string();
     if (s.compare(0, root.size(), root) != 0) return;
     std::error_code ec;
     if (!removed) {
@@ -293,7 +337,7 @@ void file_hook(const char *path, int removed) {
     if (it == g_plain.end()) return;
     back_up(it->second, true);
     fs::remove(it->second, ec);
-    std::printf("[SAVE] deleted %s (a copy is in backups)\n", it->second.string().c_str());
+    std::fprintf(stderr, "[SAVE] deleted %s (a copy is in backups)\n", it->second.string().c_str());
     g_plain.erase(it);
 }
 
@@ -327,7 +371,7 @@ void take_over(const fs::path &folder) {
                 Bytes check;
                 if (!write(to, d) || !read(to, check) || check != d) { all = false; continue; }
                 any = true;
-                std::printf("[SAVE] %s is now %s\n", f.path().lexically_relative(folder).c_str(), to.lexically_relative(folder).c_str());
+                std::fprintf(stderr, "[SAVE] %s is now %s\n", ps(f.path().lexically_relative(folder)).c_str(), ps(to.lexically_relative(folder)).c_str());
             }
         }
     }
@@ -352,16 +396,16 @@ void take_over(const fs::path &folder) {
         }
         fs::create_directories(keep, ec);
         fs::rename(p, keep / n, ec);
-        if (ec) std::fprintf(stderr, "[SAVE] could not move %s: %s\n", p.c_str(), ec.message().c_str());
+        if (ec) std::fprintf(stderr, "[SAVE] could not move %s: %s\n", ps(p).c_str(), ec.message().c_str());
     }
     uintmax_t freed = 0;
     for (int i = 0; i <= 5; i++) {   // blank devices this runtime made: a partition table, and a cache formatted at each start
         const fs::path p = folder / ("Partition" + std::to_string(i) + ".img");
-        struct stat st;
-        if (::stat(p.c_str(), &st) == 0 && fs::remove(p, ec)) freed += static_cast<uintmax_t>(st.st_blocks) * 512;
+        const uintmax_t size = fs::file_size(p, ec);
+        if (!ec && fs::remove(p, ec)) freed += size;
     }
     for (const char *n : {"Cache", "SystemData", "TitleCache"}) fs::remove(folder / n, ec);   // if empty
-    if (any || freed) std::printf("[SAVE] save folder tidied, %.1f GB freed\n", static_cast<double>(freed) / 1e9);
+    if (any || freed) std::fprintf(stderr, "[SAVE] save folder tidied, %.1f GB freed\n", static_cast<double>(freed) / 1e9);
 }
 
 // --- the scratch folder ----------------------------------------------------------
@@ -384,7 +428,7 @@ void sweep(const fs::path &root) {
         const std::string n = e.path().filename().string();
         if (n.compare(0, std::strlen(kScratch), kScratch) != 0 || !e.is_directory(ec)) continue;
         const int pid = std::atoi(n.c_str() + std::strlen(kScratch));
-        if (pid > 0 && (pid == getpid() || (kill(pid, 0) != 0 && errno == ESRCH))) gone.push_back(e.path());
+        if (pid > 0 && (pid == pid_now() || pid_gone(pid))) gone.push_back(e.path());
     }
     for (const fs::path &p : gone) fs::remove_all(p, ec);
 }
@@ -392,7 +436,7 @@ void sweep(const fs::path &root) {
 void lay_out_one(const fs::path &plain, const std::string &save, const std::string &file) {
     Bytes d;
     if (!read(plain, d)) {
-        std::fprintf(stderr, "[SAVE] cannot read %s\n", plain.c_str());
+        std::fprintf(stderr, "[SAVE] cannot read %s\n", ps(plain).c_str());
         return;
     }
     const fs::path dir = title_dir(g_scratch) / code(save);
@@ -419,7 +463,7 @@ void lay_out() {
     }
     if (fs::is_directory(g_folder / "other", ec))
         fs::copy(g_folder / "other", g_scratch, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
-    std::printf("[SAVE] %d save(s) from %s\n", n, g_folder.string().c_str());
+    std::fprintf(stderr, "[SAVE] %d save(s) from %s\n", n, g_folder.string().c_str());
 }
 
 // --- save_folder.txt ---------------------------------------------------------------
@@ -431,7 +475,7 @@ bool headless() {
 
 // Yes: the first button. test_answer: for runs with nobody there.
 bool ask(const std::string &text, const char *yes, const char *no) {
-    std::printf("[SAVE] asked: %s\n", text.c_str());
+    std::fprintf(stderr, "[SAVE] asked: %s\n", text.c_str());
     if (headless()) {
         const char *v = std::getenv("TW05_SAVE_ANSWER");
         return !v || *v != '0';
@@ -451,8 +495,13 @@ std::string trim(std::string s) {
 }
 
 std::string computer() {
+#if defined(_WIN32)
+    const char *n = std::getenv("COMPUTERNAME");
+    return n && *n ? n : "this computer";
+#else
     char n[256] = {};
     return gethostname(n, sizeof n - 1) == 0 && n[0] ? n : "this computer";
+#endif
 }
 
 bool has_saves(const fs::path &p) {
@@ -467,13 +516,18 @@ fs::path chosen_folder(const fs::path &local) {
     std::string path;
     if (const char *v = std::getenv("RECOMP_SAVE_DIR"); v && *v) {
         path = v;
-        unsetenv("RECOMP_SAVE_DIR");   // the kernel would send the title's saves straight there
+#if defined(_WIN32)
+        _putenv("RECOMP_SAVE_DIR=");
+#else
+        unsetenv("RECOMP_SAVE_DIR");
+#endif
+        // the kernel would send the title's saves straight there
     } else {
         const fs::path file = "save_folder.txt";
         std::error_code ec;
         if (!fs::exists(file, ec)) {
             std::ofstream(file) << "# Where the game keeps its saves. Put a folder's full path on a line of its own below, without a #, such as\n"
-                                   "#   ~/Documents/Tiger Woods saves\n"
+                                   "#   ~/Documents/Tiger Woods saves   (~ is your home folder; on Windows a path such as D:\\Tiger Woods saves works too)\n"
                                    "# It can be in a folder that iCloud Drive, Google Drive or another sync app shares between your computers.\n"
                                    "# With no path, the saves stay in the saves folder beside the game. An empty folder is offered this\n"
                                    "# computer's saves the first time.\n";
@@ -485,7 +539,7 @@ fs::path chosen_folder(const fs::path &local) {
     }
     if (path.empty()) return local;
     if (path == "~" || path.compare(0, 2, "~/") == 0)
-        if (const char *home = std::getenv("HOME")) path = home + path.substr(1);
+        if (const char *home = std::getenv("HOME") ? std::getenv("HOME") : std::getenv("USERPROFILE")) path = home + path.substr(1);
     std::error_code ec;
     const fs::path chosen = fs::absolute(path, ec);
     if (!fs::is_directory(chosen, ec)) {
@@ -544,14 +598,15 @@ fs::path tw_plain_saves_begin(const fs::path &local, bool may_ask) {
     const fs::path root = scratch_root();
     fs::create_directories(root, ec);
     sweep(root);
-    g_scratch = root / (kScratch + std::to_string(getpid()));
+    g_scratch = root / (kScratch + std::to_string(pid_now()));
     if (!fs::create_directories(g_scratch, ec) && !fs::is_directory(g_scratch, ec)) {
-        std::fprintf(stderr, "[SAVE] cannot make %s: %s\n", g_scratch.c_str(), ec.message().c_str());
+        std::fprintf(stderr, "[SAVE] cannot make %s: %s\n", ps(g_scratch).c_str(), ec.message().c_str());
         std::exit(1);
     }
     g_scratch = fs::canonical(g_scratch, ec);
     lay_out();
     g_xbox_file_hook = file_hook;
+    g_xbox_exit_hook = tw_plain_saves_end;
     return g_scratch;
 }
 

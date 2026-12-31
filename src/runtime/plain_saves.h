@@ -2,7 +2,6 @@
 #pragma once
 #include <filesystem>
 
-#if !defined(_WIN32)
 #define TW05_PLAIN_SAVES 1
 
 // Before the kernel's paths are set up. local: the saves folder beside the game; ask: a save_folder.txt there may name
@@ -12,4 +11,3 @@ std::filesystem::path tw_plain_saves_begin(const std::filesystem::path &local, b
 
 // Before the program ends (also run by exit()).
 extern "C" void tw_plain_saves_end(void);
-#endif
