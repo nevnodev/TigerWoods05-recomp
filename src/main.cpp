@@ -13,7 +13,7 @@
 // else /sdcard/tw2005 when that does; the process works from there, logs to
 // tw2005.log and reads KEY=VALUE switches from tw2005.env in it. SDL's main
 // thread keeps the window and the event pump (gfx_nv2a.cpp); the guest runs
-// on a thread of its own.
+// on a thread of its own. macOS does the same with its main thread.
 
 #include <cstddef>
 #include <cstdint>
@@ -32,7 +32,16 @@
 #include "runtime/disc_setup.h"
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
+#endif
+// These keep SDL's window and events on the main thread; the guest runs on one
+// of its own.
+#if defined(__ANDROID__) || defined(__APPLE__)
+#define TW05_GUEST_THREAD 1
 #include <pthread.h>
+#endif
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#include <unistd.h>
 #endif
 
 extern "C" {
@@ -61,7 +70,7 @@ void tw_prompt_icons_init(const char *game_dir);   // prompt_icons.cpp
 int tw_saves_resign(const char *save_root);
 void tw_xonline_init(void);
 void tw_gfx_init(void);   // gfx_nv2a.cpp: OpenGL 3.3 / ES 3.0 NV2A back end
-void tw_gfx_main_thread(void);   // Android: window + events on SDL's main thread
+void tw_gfx_main_thread(void);   // Android, macOS: window + events on SDL's main thread
 void xbox_GuestCpuJoin(void);
 void xbox_GuestCpuPart(void);
 void xbox_DpcMarkGuestThread(void);
@@ -203,6 +212,27 @@ void apply_title_defaults() {
 void enter_game_root(int argc) {
     std::error_code ec;
     if (argc > 1 || fs::exists("game_data/default.xbe", ec)) return;
+#if defined(__APPLE__)
+    // In an .app: the folder holding it, when the game is there; else
+    // Application Support, where the disc image is unpacked and saves go
+    // (an app replaced by a new version keeps them).
+    if (const char *base = SDL_GetBasePath(); base && std::strstr(base, ".app/Contents/")) {
+        fs::path app = base;
+        while (app.has_relative_path() && app.extension() != ".app") app = app.parent_path();
+        if (fs::exists(app.parent_path() / "game_data/default.xbe", ec)) {
+            fs::current_path(app.parent_path(), ec);
+        } else if (char *pref = SDL_GetPrefPath(nullptr, "TigerWoods05")) {
+            fs::current_path(pref, ec);
+            SDL_free(pref);
+        }
+        const std::string log = (fs::current_path(ec) / "tw2005.log").string();
+        if (!isatty(1)) {
+            std::freopen(log.c_str(), "w", stdout);
+            std::freopen(log.c_str(), "a", stderr);
+        }
+        return;
+    }
+#endif
     if (const char *base = SDL_GetBasePath()) fs::current_path(base, ec);
 }
 
@@ -264,6 +294,9 @@ void android_enter_data_root() {
     std::freopen(log.c_str(), "a", stderr);
     std::printf("[BOOT] data root %s%s\n", root.string().c_str(), ec ? " (not usable)" : "");
 }
+#endif
+
+#if defined(TW05_GUEST_THREAD)
 
 // The guest thread: lifted code recurses on the native stack, so it gets far
 // more than a default pthread.
@@ -359,7 +392,13 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "[BOOT] flat dispatch unavailable; using binary search\n");
     xbox_WatchdogStart();
 
-#if defined(__ANDROID__)
+#if defined(TW05_GUEST_THREAD)
+#if defined(__APPLE__)
+    // The window's, on this thread; off-screen runs only take the GL entry
+    // points from it.
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
+        std::fprintf(stderr, "[BOOT] SDL video init failed: %s\n", SDL_GetError());
+#endif
     // xbox_kernel_bridge_init joined this thread to the guest CPU; from here it
     // only keeps the window, so it lets go before the guest thread takes over.
     xbox_GuestCpuPart();
@@ -368,6 +407,10 @@ int main(int argc, char **argv) {
         pthread_t th;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 64u << 20);
+#if defined(__APPLE__)
+        // As the main thread it stands in for: the performance cores.
+        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         const int rc = pthread_create(&th, &attr, guest_thread, nullptr);
         pthread_attr_destroy(&attr);
         if (rc != 0) {

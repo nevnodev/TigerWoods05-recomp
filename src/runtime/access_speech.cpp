@@ -2,7 +2,8 @@
 //
 // Windows: NVDA, through its controller client (nvdaControllerClient64.dll, from NVDA's controller client
 // package) beside the exe, while NVDA runs. With no screen reader nothing is spoken: there is no system voice, so a
-// player who does not use one hears nothing new. Other platforms only log for now.
+// player who does not use one hears nothing new. macOS: VoiceOver (access_speech_mac.mm).
+// Other platforms only log for now.
 // Every text is also logged, so a run can be checked without a reader.
 #include "access_speech.h"
 
@@ -104,6 +105,11 @@ bool AccessReaderRunning() {
     }
     return running;
 }
+#elif defined(__APPLE__)
+void AccessSpeakMac(const std::string &text);   // access_speech_mac.mm
+namespace {
+void Speak(const std::string &text) { AccessSpeakMac(text); }
+}  // namespace
 #else
 namespace {
 void Speak(const std::string &) {}

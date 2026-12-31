@@ -43,10 +43,15 @@
 
 extern "C" int tw_gfx_in_world(void);  // gfx_nv2a.cpp
 extern "C" ptrdiff_t g_xbox_mem_offset;  // the guest's RAM in ours
+#if defined(_WIN32)
 bool AccessScanOn();  // TEMP access_scan.cpp
 void AccessScanSnap(int i);
 void AccessScanReport(const char* what);
 void AccessScanDump(int n, const char* tag);
+#else
+static bool AccessScanOn() { return false; }
+static void AccessScanDump(int, const char*) {}
+#endif
 
 namespace access_golf {
 namespace {

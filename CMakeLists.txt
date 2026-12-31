@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(tw2005_recomp LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -67,7 +70,7 @@ add_subdirectory(${TW05_SDL_NET_DIR} ${CMAKE_BINARY_DIR}/third_party/SDL_net EXC
 # library targets; nothing from it is compiled into our sources.
 # ---------------------------------------------------------------------------
 set(XBOXRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-if(ANDROID)
+if(ANDROID OR APPLE)
     set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
 endif()
 set(XBOXRECOMP_SDL3_TARGET ${TW05_SDL3_TARGET})
@@ -133,7 +136,6 @@ add_library(tw05_runtime OBJECT
     src/runtime/access_speech.cpp
     src/runtime/access_typing.cpp
     src/runtime/access_golf.cpp
-    src/runtime/access_scan.cpp
     src/runtime/xonline_signin.cpp
     src/runtime/save_sign.cpp
     src/runtime/xonline_offline.cpp
@@ -141,6 +143,12 @@ add_library(tw05_runtime OBJECT
     src/runtime/rte_calendar.cpp
     src/runtime/recomp_hooks.cpp
     src/runtime/gfx_nv2a.cpp)
+if(APPLE)
+    target_sources(tw05_runtime PRIVATE src/runtime/access_speech_mac.mm)
+endif()
+if(WIN32)
+    target_sources(tw05_runtime PRIVATE src/runtime/access_scan.cpp)   # TEMP test aid
+endif()
 target_link_libraries(tw05_runtime PUBLIC ${TW05_SDL3_TARGET} SDL3_net::SDL3_net)
 target_include_directories(tw05_runtime PRIVATE ${TW05_XBOXRECOMP_DIR}/src/kernel)
 
@@ -161,6 +169,10 @@ if(WIN32)
     target_sources(tw2005 PRIVATE src/platform/fault_win32.cpp)
 else()
     target_sources(tw2005 PRIVATE src/platform/fault_posix.cpp)
+endif()
+if(APPLE)
+    target_sources(tw2005 PRIVATE src/platform/gl_context_mac.cpp)
+    target_link_libraries(tw2005 PRIVATE "-framework OpenGL" "-framework AppKit")
 endif()
 # Linux (glibc, x86_64): keep the program starting on older glibc releases
 # (src/platform/glibc_compat.c).

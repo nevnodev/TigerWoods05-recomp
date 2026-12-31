@@ -68,6 +68,10 @@ int xbox_PvideoHostOverlay(uint32_t *dst, unsigned w, unsigned h);
 }
 
 void tw_async_log_drain();   // src/platform
+#if defined(__APPLE__)
+bool tw_cgl_make_context(void *share);   // src/platform/gl_context_mac.cpp
+void *tw_cgl_current();
+#endif
 
 namespace {
 
@@ -1001,6 +1005,9 @@ struct State {
     // The executor's context lives on its own hidden window: the game's
     // window and its context are the window thread's alone.
     SDL_Window *gpu_win = nullptr;
+#if defined(__APPLE__)
+    void *win_cgl = nullptr;   // the window context's CGL object, for the GPU thread's to share with
+#endif
     bool share_ready = false;             // the window thread's context exists
     uint32_t win_flips = 0;
     uint64_t win_t0 = 0;
@@ -1428,9 +1435,9 @@ bool init_gl() {
     s.init_tried = true;
     if (s.host_present) {
         // Made (and pumped) on the window thread; this thread renders into it.
-        // Android: SDL's video and event calls belong to SDL's main thread,
-        // which waits in tw_gfx_main_thread for this request.
-#if defined(__ANDROID__)
+        // Android, macOS: SDL's video and event calls belong to the main
+        // thread, which waits in tw_gfx_main_thread for this request.
+#if defined(__ANDROID__) || defined(__APPLE__)
         std::unique_lock<std::mutex> lk(s.win_mu);
         s.win_request = true;
         s.win_cv.notify_all();
@@ -1447,12 +1454,27 @@ bool init_gl() {
         }
         set_gl_attributes();
         // Off-screen: the toolkit's presenter shows guest memory.
+#if defined(__APPLE__)
+        // No window off the main thread; main() brought SDL video up there.
+        if (!SDL_GL_LoadLibrary(nullptr)) {
+            std::fprintf(stderr, "[GFX] OpenGL library: %s\n", SDL_GetError());
+            return false;
+        }
+#else
         s.window = SDL_CreateWindow("tw2005 gpu", 64, 64, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+#endif
     }
+#if defined(__APPLE__)
+    if (s.host_present && !s.window) {
+#else
     if (!s.window) {
+#endif
         std::fprintf(stderr, "[GFX] window failed: %s\n", SDL_GetError());
         return false;
     }
+#if defined(__APPLE__)
+    bool cgl_ok = false;
+#endif
     // This thread's drawable: the hidden window (off-screen), or with the
     // host window a hidden one of its own.
     if (s.host_present) {
@@ -1480,6 +1502,13 @@ bool init_gl() {
             }
         }
         s.gpu_win = nullptr;
+#elif defined(__APPLE__)
+        // No window of its own either: a context with no drawable at all.
+        {
+            std::unique_lock<std::mutex> lk(s.win_mu);
+            s.p_cv.wait(lk, [] { return s.share_ready; });
+        }
+        cgl_ok = s.win_cgl && tw_cgl_make_context(s.win_cgl);
 #else
         s.gpu_win = SDL_CreateWindow("tw2005 gpu", 64, 64, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
         {
@@ -1493,12 +1522,17 @@ bool init_gl() {
         }
 #endif
     } else {
+#if defined(__APPLE__)
+        cgl_ok = tw_cgl_make_context(nullptr);
+#endif
         s.gpu_win = s.window;
         s.ctx = s.gpu_win ? SDL_GL_CreateContext(s.gpu_win) : nullptr;
     }
 #if defined(__ANDROID__)
     // Already current (egl_detach_from_window); SDL would release it.
     const bool gl_ok = s.ctx && load_gl();
+#elif defined(__APPLE__)
+    const bool gl_ok = cgl_ok && load_gl();   // already current
 #else
     const bool gl_ok = s.ctx && SDL_GL_MakeCurrent(s.gpu_win, s.ctx) && load_gl();
 #endif
@@ -3967,6 +4001,9 @@ void host_window_main() {
         // then taken back for good.
         SDL_GLContext wc = SDL_GL_CreateContext(s.window);
         if (!wc) std::fprintf(stderr, "[GFX] window context failed: %s\n", SDL_GetError());
+#if defined(__APPLE__)
+        s.win_cgl = wc ? tw_cgl_current() : nullptr;
+#endif
         if (wc) SDL_GL_MakeCurrent(s.window, nullptr);
         std::unique_lock<std::mutex> lk(s.win_mu);
         s.win_ctx = wc;
@@ -5535,7 +5572,7 @@ bool start() {
 
 }  // namespace
 
-// Android: SDL's main thread (main) parks here. It makes the window, pumps
+// Android, macOS: SDL's main thread (main) parks here. It makes the window, pumps
 // events and presents once the GPU back end asks for the window (init_gl), and
 // never returns: the process ends on a quit event or when the guest returns.
 // Elsewhere the window has a thread of its own and this is not called.
