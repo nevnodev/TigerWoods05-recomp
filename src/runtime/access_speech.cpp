@@ -8,6 +8,7 @@
 #include "access_speech.h"
 
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -121,5 +122,7 @@ bool AccessReaderRunning() { return false; }
 void AccessSay(const std::string &text) {
     if (text.empty()) return;
     std::fprintf(stderr, "[ACCESS] say: %s\n", text.c_str());
-    Speak(text);
+    // TW05_ACCESS_MUTE=1: a test aid, the log only
+    static const bool mute = [] { const char *v = std::getenv("TW05_ACCESS_MUTE"); return v && *v == '1'; }();
+    if (!mute) Speak(text);
 }

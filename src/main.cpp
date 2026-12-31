@@ -86,7 +86,7 @@ extern uint32_t g_xbox_stack_size;
 #if defined(_MSC_VER)
 extern "C" __declspec(thread) uint32_t g_esp;
 #else
-extern "C" thread_local uint32_t g_esp;
+extern "C" __thread uint32_t g_esp;
 #endif
 
 // src/platform: MMIO fault routing and crash reports.

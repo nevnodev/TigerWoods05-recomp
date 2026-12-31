@@ -34,7 +34,7 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment);
 #if defined(_MSC_VER)
 extern "C" __declspec(thread) uint32_t g_esp, g_eax;
 #else
-extern "C" thread_local uint32_t g_esp, g_eax;
+extern "C" __thread uint32_t g_esp, g_eax;
 #endif
 
 namespace {

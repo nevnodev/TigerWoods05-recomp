@@ -49,7 +49,7 @@ void xbox_Nv2aPassWait(void);
 #if defined(_MSC_VER)
 extern "C" __declspec(thread) uint32_t g_esp, g_eax, g_ecx, g_esi;
 #else
-extern "C" thread_local uint32_t g_esp, g_eax, g_ecx, g_esi;
+extern "C" __thread uint32_t g_esp, g_eax, g_ecx, g_esi;
 #endif
 
 namespace {

@@ -69,6 +69,8 @@ int xbox_PvideoHostOverlay(uint32_t *dst, unsigned w, unsigned h);
 
 void tw_async_log_drain();   // src/platform
 #if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
 bool tw_cgl_make_context(void *share);   // src/platform/gl_context_mac.cpp
 void *tw_cgl_current();
 #endif
@@ -5368,6 +5370,9 @@ void call(std::function<void()> fn) {
 }
 
 void worker() {
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);   // the performance cores
+#endif
     for (;;) {
         uint64_t t = tail.load(std::memory_order_relaxed);
         if (t == head.load(std::memory_order_acquire)) {

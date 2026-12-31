@@ -63,6 +63,7 @@ static int android_memfd_create(const char *name, unsigned flags)
 #include <sys/stat.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <pthread/qos.h>
 #else
 #include <sys/sysinfo.h>
 #endif
@@ -1082,6 +1083,12 @@ static void *thread_trampoline(void *arg)
     t_self_obj = o;
     t_tid      = o->tid;
 
+#if defined(__APPLE__)
+    /* The guest's CPU, its interrupts and the APU's frames all have
+     * deadlines of a few ms. At the default class their sleeps are coalesced
+     * and they may land on the efficiency cores. */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 #if defined(__linux__)
     /* The process mask, not the creator's: see process_mask_capture. */
     if (s_process_mask) {

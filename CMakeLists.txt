@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
+set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Oldest macOS the app runs on")
 project(tw2005_recomp LANGUAGES C CXX)
 if(APPLE)
     enable_language(OBJCXX)
@@ -173,6 +174,12 @@ endif()
 if(APPLE)
     target_sources(tw2005 PRIVATE src/platform/gl_context_mac.cpp)
     target_link_libraries(tw2005 PRIVATE "-framework OpenGL" "-framework AppKit")
+    # An .app; the game's files stay outside it (main.cpp, enter_game_root).
+    # The generated game code is linked in, as on the other platforms.
+    set_target_properties(tw2005 PROPERTIES
+        MACOSX_BUNDLE ON
+        OUTPUT_NAME "Tiger Woods 2005"
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/mac/Info.plist.in)
 endif()
 # Linux (glibc, x86_64): keep the program starting on older glibc releases
 # (src/platform/glibc_compat.c).

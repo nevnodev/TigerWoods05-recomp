@@ -19,8 +19,8 @@ using recomp_func_t = void (*)(void);
 extern "C" __declspec(thread) uint32_t g_esp;
 extern "C" __declspec(thread) uint32_t g_eax;
 #else
-extern "C" thread_local uint32_t g_esp;
-extern "C" thread_local uint32_t g_eax;
+extern "C" __thread uint32_t g_esp;
+extern "C" __thread uint32_t g_eax;
 #endif
 
 namespace {
