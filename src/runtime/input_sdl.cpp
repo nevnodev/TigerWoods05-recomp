@@ -370,6 +370,7 @@ static void note_pad(const XboxGamepad &g) {
 std::string tw_input_key_name(const char *control) {
     for (const Control &c : kControls) {
         if (std::strcmp(c.name, control) != 0) continue;
+        if (c.job == kTwPadStart) return tw_gfx_in_world() ? "Escape" : "Enter";
         const char *v = std::getenv((std::string("RECOMP_KEY_") + control).c_str());
         const std::string keys = v && *v ? v : c.key;
         std::string best;   // of "Z,Enter" the one with a name
@@ -485,8 +486,10 @@ extern "C" uint32_t xbox_InputGetState(uint32_t port, XboxInputState *state) {
             // is not. The same press of Enter does not go on to choose the first thing after it.
             static bool started = false;
             const bool enter = xbox_FramebufferKeyDown(0x0D);
+            // No key's Start gets past here: only Escape pauses, below. Space is the swing, and nothing where there is none
+            // to make. (Not left to tw_gfx_in_world: a course's fades and loading are not in it.)
+            kb.Gamepad.wButtons &= static_cast<uint16_t>(~kStart);
             if (tw_access_opening()) {
-                kb.Gamepad.wButtons &= static_cast<uint16_t>(~kStart);
                 if (enter) kb.Gamepad.wButtons |= kStart, started = true;
             } else if (!enter) started = false;
             if (started) kb.Gamepad.bAnalogButtons[kA] = 0;
