@@ -652,12 +652,28 @@ void Finish() {
         g_changing = false;
         if (!g_spoke && g_new_title.empty() && g_new_tab.empty() && g_new_message.empty() && g_new_row.empty()) {
             std::vector<std::string> lines;
+            // The tutorial's panel, top left ("LESSON 5", "50% POWER", its tip), comes back after every shot: each of
+            // its lines is said once a lesson, and the next lesson's too, which reuses the same text elements.
+            // ("50% POWER" after a swing sounded like the power set.)
+            static std::string lesson;
+            static std::set<std::string> panel_said;
+            std::string on_screen;
             for (const Text& t : g_texts)
-                if (!g_before.count(t.element) && !t.text.empty() && t.y <= kLegends && !Spread(t) &&
+                if (t.y < 40 && t.x < 80 && t.text.rfind("LESSON ", 0) == 0) on_screen = t.text;
+            if (!on_screen.empty() && on_screen != lesson) lesson = on_screen, panel_said.clear();
+            const auto fresh = [&](const Text& t) {
+                if (!on_screen.empty() && t.x < 80 && t.y < 100) return !panel_said.count(t.text);
+                return !g_before.count(t.element);
+            };
+            for (const Text& t : g_texts)
+                if (fresh(t) && !t.text.empty() && t.y <= kLegends && !Spread(t) &&
                     std::find(lines.begin(), lines.end(), t.text) == lines.end())
                     lines.push_back(t.text);
             if (lines.size() <= 6)
                 for (const std::string& l : lines) {
+                    if (!on_screen.empty())
+                        for (const Text& t : g_texts)
+                            if (t.text == l && t.x < 80 && t.y < 100) panel_said.insert(l);
                     const bool joins = !block.empty() && !std::ispunct(uint8_t(block.back())) && std::islower(uint8_t(l[0]));
                     block += block.empty() ? l : (joins ? " " : ". ") + l;
                 }

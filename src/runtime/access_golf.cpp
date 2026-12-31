@@ -653,9 +653,23 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     static float boost_at = -1, boost_n = 0;               // TEST: an analog button tapped in the backswing, how often
     const auto now = Clock::now();
     const float t = std::chrono::duration<float>(now - start).count();
+    // TW05_GOLF_KEYS=<file>: a test aid, as TW05_INPUT_HOLD is. Its characters are pressed as keys, then it is removed.
+    static const char* keys_file = std::getenv("TW05_GOLF_KEYS");
+    if (keys_file && *keys_file)
+        if (std::FILE* f = std::fopen(keys_file, "rb")) {
+            char buf[32];
+            const size_t n = std::fread(buf, 1, sizeof buf, f);
+            std::fclose(f);
+            std::remove(keys_file);
+            for (size_t i = 0; i < n; i++)
+                if (buf[i] >= ' ') {
+                    const bool taken = OnKey(buf[i], true, false, 0);
+                    std::fprintf(stderr, "[ACCESS] golf: test key '%c' %s\n", buf[i], taken ? "taken" : "passed on");
+                }
+        }
     std::lock_guard lk(g_in);
     g_drive_idle = phase == Phase::Idle && g_pulses.empty();
-    if (!tw_gfx_in_world()) {  // nothing of a course's carries into the menus
+    if (!tw_gfx_in_world() && !keys_file) {  // nothing of a course's carries into the menus (a windowless test never sees one)
         g_swing_go = false;
         g_mouse_swing = false;
         g_to_putter = 0;
@@ -689,23 +703,24 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         if (g_swing_go && HudUp()) {
             g_swing_go = false;
             power = g_power / 100.f;
-            {   // the stick held all the way back until the club reaches the top gives full power, and the top comes
-                // sooner with a shorter club; let go sooner for less (in Practice: a driver's top at about 0.8 s,
-                // a 2 iron's 0.7, a 9 iron's 0.5)
-                std::string club;
+            {   // The stick held back until the club reaches the top gives full power, let go sooner less. The game's
+                // golfers get there at 0.8 to 0.85 s with every club measured (the ball followed in the tutorial: 3 wood,
+                // 7, 9 and pitching wedge), and holding much past it loses a little again. Distance is not in step
+                // with the time: a 140 yard wedge goes 30 yards at 0.25 s, 56 at 0.35, 86 at 0.5, 128 at 0.7, 145 at 0.85.
+                static constexpr float kPower[] = {0.f, 0.21f, 0.40f, 0.61f, 0.91f, 1.f};
+                static constexpr float kHeld[] = {0.15f, 0.25f, 0.35f, 0.50f, 0.70f, 0.85f};
+                bool putter;
                 {
                     std::lock_guard hl(g_lock);
-                    club = g_hud.club;
+                    putter = Has(g_hud.club, "PUTTER");
                 }
-                float top = 0.6f;
-                if (Has(club, "DRIVER") || Has(club, "WOOD")) top = 0.8f;
-                else if (Has(club, "PUTTER")) top = 0.6f, power = 1;  // a putt rolls to the target: always full
-                else if (Has(club, "WEDGE")) top = 0.5f;
-                else if (Has(club, "IRON") || Has(club, "HYBRID")) {
-                    const int n = std::atoi(club.c_str());
-                    top = n <= 3 ? 0.7f : n <= 6 ? 0.62f : 0.55f;
+                if (putter) {  // a putt rolls to the target on a full stroke, however long past the top (0.6 s: half way)
+                    power = 1, back_s = 0.9f;
+                } else {
+                    int i = 1;
+                    while (i < 5 && power > kPower[i]) i++;
+                    back_s = kHeld[i - 1] + (kHeld[i] - kHeld[i - 1]) * (power - kPower[i - 1]) / (kPower[i] - kPower[i - 1]);
                 }
-                back_s = std::max(0.2f, top * power);
             }
             fwd_s = 0.f, depth = 1.f, side = 0, follow = 0.15f, ramp = 0, boost_at = -1, boost_n = 0;
             {
