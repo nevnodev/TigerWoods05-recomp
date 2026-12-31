@@ -666,7 +666,7 @@ void Finish() {
                 return !g_before.count(t.element);
             };
             for (const Text& t : g_texts)
-                if (fresh(t) && !t.text.empty() && t.y <= kLegends && !Spread(t) &&
+                if (fresh(t) && t.text != "BALL POSITION" && !t.text.empty() && t.y <= kLegends && !Spread(t) &&
                     std::find(lines.begin(), lines.end(), t.text) == lines.end())
                     lines.push_back(t.text);
             if (lines.size() <= 6)

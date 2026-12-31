@@ -128,6 +128,7 @@ std::string WindWords(const std::string& w) {
 
 std::string ShotLine(const Hud& h) {  // the club in hand
     std::string s = Lower(h.club);
+    if (const size_t deg = s.find('\xB0'); deg != std::string::npos) s.replace(deg, 1, " degree");  // "8° DRIVER", not UTF-8
     if (!h.dist.empty()) s += ", " + Words(h.dist);
     if (!h.type.empty() && Lower(h.type) != "full") s += ", " + Lower(h.type);
     return s;
@@ -192,10 +193,16 @@ bool IsHud(const std::string& t, float x, float y) {
 void Putting(const Hud& h);  // below
 void Aiming(const Hud& h);
 void ShotEnd();
-std::atomic<bool> g_stance_reset{false}, g_aim_reset{false};
+std::atomic<bool> g_stance_reset{false}, g_aim_reset{false}, g_stance_busy{false}, g_panel{false};
+std::atomic<int> g_stance_said{-1};  // a new place for the ball, to say with the distance it gives
 
 bool Frame(const std::vector<HudText>& texts) {
     if (!GolfOn()) return false;
+    {   // the game's ball position panel, open
+        bool open = false;
+        for (const HudText& t : texts) open = open || t.text == "BALL POSITION";
+        g_panel = open;
+    }
     static Hud now;
     static int still = 0;
     static bool pending_full = true;
@@ -260,6 +267,7 @@ bool Frame(const std::vector<HudText>& texts) {
     still = key(h) == key(now) ? still + 1 : 0;
     now = h;
     if (fresh) pending_full = true;
+    if (g_stance_busy && still > 7) still = 7;
     if (still != 8) {
         {
             std::lock_guard lk(g_lock);
@@ -273,11 +281,13 @@ bool Frame(const std::vector<HudText>& texts) {
     g_hud = now;
     std::string say;
     const bool new_shot = pending_full || now.shot != g_said.shot || now.to_pin != g_said.to_pin;
+    const int stance = g_stance_said.exchange(-1);
+    if (stance >= 0) say = std::string(stance == 1 ? "higher shot" : stance == 2 ? "lower shot" : "normal shot") + ", " + (new_shot ? "" : Words(now.dist));
     if (new_shot) {
-        if (now.hole != g_said.hole && !now.hole.empty()) say = HoleLine(now) + ". ";
+        if (now.hole != g_said.hole && !now.hole.empty()) say += HoleLine(now) + ". ";
         say += Full(now);
         pending_full = false;
-    } else {
+    } else if (stance < 0) {
         if (now.club != g_said.club || now.dist != g_said.dist || now.type != g_said.type) say = ShotLine(now);
         if (now.wind != g_said.wind) say += (say.empty() ? "" : ". ") + WindWords(now.wind);
         if (now.lie != g_said.lie) say += (say.empty() ? "" : ". ") + LieName(now.lie);
@@ -474,7 +484,7 @@ void Aiming(const Hud& h) {
         if (!std::isfinite(f) || std::fabs(f) > 5000) return;
     still = std::hypot(t.x - prev.x, t.z - prev.z) < 0.01f ? still + 1 : 0;
     prev = t;
-    if (still < 15) return;
+    if (still < 15 || g_stance_busy || g_panel) return;
     if (!have || g_aim_reset.exchange(false) || std::hypot(b.x - ball.x, b.z - ball.z) > 0.5f) {
         have = true, ball = b, base = t, said = 0;
         return;
@@ -483,7 +493,7 @@ void Aiming(const Hud& h) {
     const float ax = base.x - b.x, az = base.z - b.z, tx = t.x - b.x, tz = t.z - b.z;
     const float al = std::hypot(ax, az), tl = std::hypot(tx, tz);
     if (al < 1 || tl < 1) return;
-    const int off = static_cast<int>(std::lround((ax * tz - az * tx) / al));
+    const int off = static_cast<int>(std::lround((ax * tz - az * tx) / tl));
     if (off == said) return;
     said = off;
     AccessSay(off == 0 ? std::string("aim straight") : "aim " + std::to_string(std::abs(off)) + (std::abs(off) == 1 ? " yard " : " yards ") + (off > 0 ? "right" : "left"));
@@ -507,6 +517,7 @@ bool g_swing_go = false;      // Space pressed
 int g_shape = 0;              // the next full shot's curve: -1 a draw (left), 1 a fade (right)
 bool g_boost = false;         // the next full shot has the power boost: White tapped in the backswing
 int g_stance = 0;             // where the ball is in the stance: 0 middle, 1 forward (high), 2 back (low)
+int g_stance_step = 0;        // open the panel, hold the stick, close it, let go
 int g_stance_go = 0;          // presses of E waiting
 int g_to_putter = 0;          // presses of club down left to reach the putter
 bool g_mouse_swing = false;   // left button held on a course
@@ -734,6 +745,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         g_mouse_swing = false;
         g_to_putter = 0;
         g_stance_go = 0;
+        g_stance_busy = false;
     }
     if (g_stance_reset.exchange(false)) g_stance = g_shape = 0, g_boost = false;
     // the mouse swing: the stick follows the mouse while the left button is held
@@ -765,8 +777,10 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         if (g_stance_go > 0 && HudUp()) {
             g_stance_go--;
             g_stance = (g_stance + 1) % 3;
-            Say(g_stance == 1 ? "ball forward, higher shot" : g_stance == 2 ? "ball back, lower shot" : "ball in the middle");
+            Say(g_stance == 1 ? "ball forward" : g_stance == 2 ? "ball back" : "ball in the middle");
+            g_stance_busy = true;  // the shot's line waits for the new distance
             phase = Phase::Stance;
+            g_stance_step = 0;
             start = now;
             break;
         }
@@ -839,9 +853,16 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             start = now;
         }
         break;
-    case Phase::Stance:
-        if (t >= 1.7f) phase = Phase::Idle;
+    case Phase::Stance: {  // each step waits for the panel itself: a press the game missed is made again
+        const bool open = g_panel;
+        if (g_stance_step == 0 ? open : g_stance_step == 1 ? t >= 0.5f : g_stance_step == 2 ? !open : t >= 0.3f) g_stance_step++, start = now;
+        else if (t > 4) g_stance_step = 4;
+        if (g_stance_step >= 4) {
+            phase = Phase::Idle;
+            if (g_stance_go == 0) g_stance_said = g_stance, g_stance_busy = false;
+        }
         break;
+    }
     case Phase::Press:
         if (t >= 0.06f) phase = Phase::Release, start = now;
         break;
@@ -870,8 +891,8 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     const float tt = std::chrono::duration<float>(now - start).count();
     switch (phase) {
     case Phase::Stance:  // Black opens BALL POSITION, the stick holds a place in it (it springs back), Black keeps it
-        if (tt < 0.12f || (tt >= 1.1f && tt < 1.25f)) analog[kBlack] = 255;
-        ly = tt < 0.6f || g_stance == 0 ? 0 : g_stance == 1 ? 32767 : -32767;
+        if ((g_stance_step == 0 || g_stance_step == 2) && std::fmod(tt, 0.8f) < 0.12f) analog[kBlack] = 255;
+        ly = g_stance_step == 0 || g_stance == 0 ? 0 : g_stance == 1 ? 32767 : -32767;
         lx = 0;
         changed = true;
         break;

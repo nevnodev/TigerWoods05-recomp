@@ -27,6 +27,7 @@ bool AccessReaderRunning() {
 void AccessSpeakMac(const std::string &text) {
     @autoreleasepool {
         NSString *say = [NSString stringWithUTF8String:text.c_str()];
+        if (!say) say = [NSString stringWithCString:text.c_str() encoding:NSISOLatin1StringEncoding];  // the game's own text
         if (!say) return;
         // AppKit wants the main thread: the window's own (tw_gfx_main_thread). High priority: the newest text cuts
         // off the one before, as NVDA's cancel does.
