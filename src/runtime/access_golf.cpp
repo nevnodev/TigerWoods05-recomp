@@ -505,6 +505,7 @@ std::deque<Pulse> g_pulses;
 int g_power = 100;            // percent, from the number keys
 bool g_swing_go = false;      // Space pressed
 int g_shape = 0;              // the next full shot's curve: -1 a draw (left), 1 a fade (right)
+bool g_boost = false;         // the next full shot has the power boost: White tapped in the backswing
 int g_stance = 0;             // where the ball is in the stance: 0 middle, 1 forward (high), 2 back (low)
 int g_stance_go = 0;          // presses of E waiting
 int g_to_putter = 0;          // presses of club down left to reach the putter
@@ -582,7 +583,7 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     case SDLK_W: case SDLK_S: case SDLK_J: case SDLK_K: case SDLK_L:
     case SDLK_KP_2: case SDLK_KP_4: case SDLK_KP_6: case SDLK_KP_8:
         return down;  // (a release always goes through: one held since the ball was in the air would stay down)
-    case SDLK_A: case SDLK_D:  // a draw, a fade
+    case SDLK_A: case SDLK_D: case SDLK_B:  // a draw, a fade, the power boost
         break;
     case SDLK_E:  // the ball's place in the stance; its game panel left open by a bare press of Black eats the swing
         if (Has([] { std::lock_guard hl(g_lock); return g_hud.club; }(), "PUTTER")) return false;
@@ -603,10 +604,15 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     }
     switch (key) {
     case SDLK_SPACE: g_swing_go = true; break;
-    case SDLK_A: case SDLK_D: {
+    case SDLK_A: case SDLK_D: case SDLK_B: {
         {
             std::lock_guard hl(g_lock);
             if (Has(g_hud.club, "PUTTER")) break;
+        }
+        if (key == SDLK_B) {
+            g_boost = !g_boost;
+            Say(g_boost ? "power boost on" : "power boost off");
+            break;
         }
         g_shape = std::clamp(g_shape + (key == SDLK_A ? -1 : 1), -1, 1);
         Say(g_shape < 0 ? "draw, curves left" : g_shape > 0 ? "fade, curves right" : "straight");
@@ -704,7 +710,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     static float side = 0;                                 // the stick off straight in the downswing (-1..1)
     static float curve = 0;                                // back diagonally and through the opposite way (-1..1)
     static float follow = 0.15f, ramp = 0;                 // the follow-through held, the stick's time to go back
-    static float boost_at = -1, boost_n = 0;               // TEST: an analog button tapped in the backswing, how often
+    static float boost_at = -1, boost_n = 0;               // an analog button tapped in the backswing, how often
     const auto now = Clock::now();
     const float t = std::chrono::duration<float>(now - start).count();
     // TW05_GOLF_KEYS=<file>: a test aid, as TW05_INPUT_HOLD is. Its characters are pressed as keys, then it is removed.
@@ -729,7 +735,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         g_to_putter = 0;
         g_stance_go = 0;
     }
-    if (g_stance_reset.exchange(false)) g_stance = g_shape = 0;
+    if (g_stance_reset.exchange(false)) g_stance = g_shape = 0, g_boost = false;
     // the mouse swing: the stick follows the mouse while the left button is held
     if (g_mouse_swing) {
         float y = -g_mouse_y / kMouseFull, x = g_mouse_x / kMouseFull;
@@ -796,6 +802,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             }
             static const float amount = [] { const char* v = std::getenv("TW05_CURVE"); return v ? std::strtof(v, nullptr) : 0.6f; }();
             curve = is_putter ? 0.f : g_shape * amount;
+            if (g_boost && !is_putter) boost_at = kWhite, boost_n = 6;
             if (const char* path = std::getenv("TW05_SWING_FILE"))  // test runs: "back fwd depth side"
                 if (std::FILE* f = std::fopen(path, "rb")) {
                     depth = 1.f, side = 0;
