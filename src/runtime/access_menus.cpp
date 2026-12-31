@@ -170,9 +170,12 @@ bool IsTitle(const Text& t) {
     return t.flags == kTitle || (t.flags == kLabel && t.x == 0 && t.y == 0) || t.text == "GAME PAUSED";
 }
 
+bool g_box_choices = false;  // the message box up has choices of the kind all have (flags 1): its heading is not one
+
 // a text that can be part of a row: shown, not a title, tab, legend or message, and in the box while one is up
 bool InRows(const Text& t) {
     if (t.text.empty() || t.colour == kDisabled || t.flags == kField || IsTitle(t) || t.flags == kMessage || t.y < kTabs || t.y > kLegends) return false;
+    if (g_box_choices && t.flags == 0) return false;
     return g_box.empty() || g_box.count(t.element);
 }
 
@@ -197,7 +200,8 @@ std::string ColourName(uint32_t abgr, bool hair) {
 std::vector<std::string> Row(float y) {
     std::vector<const Text*> on;
     for (const Text& t : g_texts)
-        if (InRows(t) && std::fabs(t.y - y) <= kSameLine) on.push_back(&t);
+        if (InRows(t) && std::fabs(t.y - y) <= kSameLine && !(t.x > 95 && t.x < 110 && (t.text == "ATTRIBUTE" || t.text == "MODIFIERS" || t.text == "TOTAL")))
+            on.push_back(&t);  // (GOLFER SELECT's table headings, all in one spot)
     std::vector<std::string> row;
     while (!on.empty()) {
         size_t left = 0;
@@ -210,7 +214,7 @@ std::vector<std::string> Row(float y) {
         on.erase(on.begin() + std::ptrdiff_t(left));
     }
     // a label alone: its value may be a swatch of colour beside it
-    if (row.size() == 1 && (row[0].find("COLOR") != std::string::npos || row[0].find("COLOUR") != std::string::npos)) {
+    if (row.size() == 1 && (row[0].find("COLOR") != std::string::npos || row[0].find("COLOUR") != std::string::npos || row[0] == "HAIR" || row[0] == "FACIAL HAIR")) {
         float label_x = 0;
         for (const Text& t : g_texts)
             if (InRows(t) && std::fabs(t.y - y) <= kSameLine) label_x = t.x;
@@ -439,16 +443,176 @@ float Highlight(bool same_screen) {
     return NAN;
 }
 
+// ---- making a golfer: Game Face II, the clothes, the swing, the attributes
+
+// the key that presses one of the pad's buttons: RECOMP_KEY_<control>'s first, or the game's own (keyboard.c)
+std::string KeyFor(const char* control, const char* key) {
+    const char* v = std::getenv((std::string("RECOMP_KEY_") + control).c_str());
+    if (!v || !*v) return key;
+    const std::string keys = v;
+    return keys.substr(0, keys.find(','));
+}
+
+// a text's words: a line's end is a stop where a sentence starts, and a run of spaces is where the game draws a
+// button's picture. The two that do both show Y ("Press Y To Purchase/Outfit Item", "ADVANCED options by pressing Y").
+std::string Words(const std::string& text) {
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        size_t j = i;
+        bool line = false;
+        while (j < text.size() && (text[j] == ' ' || text[j] == '\n' || text[j] == '\r')) line |= text[j] == '\n', j++;
+        if (j == i) { out += text[i++]; continue; }
+        if (!out.empty() && j < text.size()) {
+            if (line) {
+                if (text[j] == '.') { i = j; continue; }
+                if (std::isalnum(uint8_t(out.back())) && std::isupper(uint8_t(text[j]))) out += '.';
+            } else if (j - i >= 6)
+                out += " " + (text.find("Purchase/Outfit") != std::string::npos || text.find("ADVANCED options") != std::string::npos ? KeyFor("Y", "V") : std::string("the button shown"));
+            out += ' ';
+        }
+        i = j;
+    }
+    return out;
+}
+
+std::string TitleNow() {
+    for (const Text& t : g_texts)
+        if (IsTitle(t) && t.text.find_first_not_of(' ') != std::string::npos) return t.text;
+    return {};
+}
+
+bool IsNumber(const std::string& s) {  // "50%" or "50": a slider's value
+    return !s.empty() && std::isdigit(uint8_t(s[0])) && s.find_first_not_of("0123456789%") == std::string::npos;
+}
+
+// A slider's value is drawn on its bar, 10 or 11 above its label's line, and only on the chosen row: put it on the line.
+void SliderValues() {
+    for (Text& v : g_texts) {
+        if (v.flags != 1 || !IsNumber(v.text) || v.y < kTabs) continue;
+        for (const Text& t : g_texts)
+            if (t.flags == kLabel && !t.text.empty() && t.y - v.y >= 9.5f && t.y - v.y <= 13 && t.x < v.x) {
+                v.y = t.y;
+                break;
+            }
+    }
+}
+
+bool g_in_shop = false;
+std::string g_new_shop;  // the shop's words, waiting to be said
+
+// The clothes (SHIRTS, PANTS/SHORTS, SHOES and the Pro Shop's like them): every text of the item is drawn at the panel's
+// own corner, so none is on a line of its own. They are read by their words and taken out of the screen's texts.
+void Shop(const std::string& title) {
+    static std::string said_item, said_state, said_category, said_cash, was, hinted;
+    static int still = 0, away = 0;
+    const Text* count = nullptr;
+    bool brand = false, box = false;
+    for (const Text& t : g_texts) {
+        const size_t slash = t.text.find(" / ");
+        if (t.flags == 1 && slash != std::string::npos && slash > 0 && t.text.find_first_not_of("0123456789 /") == std::string::npos) count = &t;
+        brand |= t.text.rfind("BRAND:", 0) == 0;
+        box |= t.flags == kMessage && !t.text.empty();
+    }
+    g_in_shop = count && brand && !box;
+    if (!count || !brand) {
+        if (++away > 20) said_item.clear(), said_category.clear(), said_cash.clear(), g_new_shop.clear(), hinted.clear();
+        return;
+    }
+    away = 0;
+    const auto trim = [](std::string s) {
+        const size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' ');
+        s = a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+        for (size_t i; (i = s.find(" /")) != std::string::npos;) s.replace(i, 2, " and ");  // "Black /Light Bone"
+        for (size_t i; (i = s.find("$ ")) != std::string::npos;) s.erase(i + 1, 1);
+        return s;
+    };
+    const auto after = [&](const Text& t, const char* head, std::string& to) {
+        if (t.text.rfind(head, 0) != 0) return false;
+        to = trim(t.text.substr(std::strlen(head)));
+        return true;
+    };
+    std::string name, colour, maker, level, stock, price, cash, category, helps, action;
+    bool own = false, back = false, advance = false;
+    std::vector<uint32_t> drop;
+    const float px = [&] { for (const Text& t : g_texts) if (t.text.rfind("BRAND:", 0) == 0) return t.x; return 0.f; }();
+    const float py = [&] { for (const Text& t : g_texts) if (t.text.rfind("BRAND:", 0) == 0) return t.y; return 0.f; }();
+    for (const Text& t : g_texts) {
+        if (t.flags == kMessage || IsTitle(t)) continue;
+        back |= t.text == "BACK" && t.y > kLegends;
+        advance |= t.text == "ADVANCE" && t.y > kLegends;
+        if (t.y > kLegends) continue;
+        const bool panel = std::fabs(t.x - px) < 1 && std::fabs(t.y - py) < 1;
+        if (after(t, "BRAND:", maker) || after(t, "COLOR:", colour) || after(t, "LEVEL:", level) || after(t, "AVAILABILITY:", stock) || after(t, "PURCHASE PRICE:", price)) {
+        } else if (t.text == "YOU OWN THIS ITEM") own = true;
+        else if (t.text == "EQUIP" || t.text.rfind("PURCHASE", 0) == 0) action = t.text;
+        else if (&t == count || t.text.find_first_not_of(' ') == std::string::npos) {
+        } else if (panel && t.text.find('$') != std::string::npos) cash = trim(t.text);
+        else if (panel && t.flags == 1 && t.text != "BUYING INFO") name = trim(t.text);
+        else if (panel && t.flags == 0) helps += (helps.empty() ? "" : " and ") + trim(t.text);  // what it adds to: LUCK
+        else if (panel) {
+        } else if (!box && t.flags == 1 && std::fabs(t.y - py) > 20) category = trim(t.text);
+        else continue;
+        drop.push_back(t.element);
+    }
+    if (stock == "PURCHASED") own = true;
+    std::string state = own ? (action.empty() ? "wearing it" : "you own it") : price.empty() ? stock : price;
+    if (!own && !price.empty() && stock != "IN STOCK") state += ", " + stock;
+    if (!own && back && !advance) state = "Preview. " + KeyFor("B", "X") + ", back";
+    const std::string place = trim(count->text), of = place.substr(0, place.find(' '));
+    g_texts.erase(std::remove_if(g_texts.begin(), g_texts.end(), [&](const Text& t) { return std::find(drop.begin(), drop.end(), t.element) != drop.end(); }), g_texts.end());
+    const std::string all = name + "|" + colour + "|" + maker + "|" + state + "|" + cash + "|" + category + "|" + place + (back ? "b" : "");
+    still = all == was ? still + 1 : 0;
+    was = all;
+    if (box) {  // read again once the box has gone
+        said_item.clear();
+        g_new_shop.clear();
+        return;
+    }
+    if (still < kStill || !back || name.empty()) return;
+    std::string line;
+    const auto add = [&](const std::string& s) { if (!s.empty()) line += (line.empty() ? "" : ", ") + s; };
+    const std::string item = name + "|" + colour + "|" + maker + "|" + place + "|" + category;
+    if (item != said_item) {
+        if (category != said_category) line = category + ". ";
+        std::string words = name;
+        for (const std::string& s : {colour, maker, state, level.empty() ? std::string() : "level " + level, helps.empty() ? std::string() : "adds " + helps})
+            if (!s.empty()) words += ", " + s;
+        line += words + ", " + of + " of " + place.substr(place.rfind(' ') + 1);
+    } else if (state != said_state) line = state;
+    if (cash != said_cash && !cash.empty()) add("cash " + cash);
+    if (line.empty()) return;
+    if (hinted != title) {  // the screen's own button legends, once
+        hinted = title;
+        line += ". " + KeyFor("Y", "V") + ", wear or buy. " + KeyFor("X", "C") + ", search. Enter, next screen";
+    }
+    said_item = item, said_state = state, said_category = category, said_cash = cash;
+    g_new_shop = line;
+}
+
+// CREATE-A-SWING's rows have the same names in each part of the swing, which only a picture tells
+const char* SwingPart(float y) {
+    return y < 110 ? "Address" : y < 177 ? "Backswing" : y < 229 ? "Top of swing" : y < 280 ? "Downswing" : y < 336 ? "Follow through" : nullptr;
+}
+
 void Finish() {
     if (raw) RawFinish(g_pictures, g_last_pictures);
     {   // on a course, the shot HUD is the golf reader's (access_golf.cpp)
         std::vector<access_golf::HudText> hud;
         for (const Text& t : g_texts) hud.push_back({t.text, t.x, t.y});
-        if (access_golf::Frame(hud))
+        const bool shot = access_golf::Frame(hud);
+        if (shot)
             g_texts.erase(std::remove_if(g_texts.begin(), g_texts.end(), [](const Text& t) { return access_golf::IsHud(t.text, t.x, t.y); }), g_texts.end());
         // the course's legend for a hint (a button's picture beside it) comes and goes with every menu
         g_texts.erase(std::remove_if(g_texts.begin(), g_texts.end(), [](const Text& t) { return t.text == "GAMEPLAY HINT" && t.x < 100 && t.y > 250; }), g_texts.end());
     }
+    const std::string title_now = TitleNow();
+    const bool making = title_now == "GAME FACE II" || title_now == "GAMEFACE II" || title_now == "SET INITIAL SWING" || title_now == "CREATE-A-SWING" || title_now == "ATTRIBUTES";
+    if (!making)
+        g_texts.erase(std::remove_if(g_texts.begin(), g_texts.end(), [](const Text& t) { return access_golf::IsResult(t.text, t.x, t.y); }), g_texts.end());
+    if (making)  // flashes over the golfer at every change, as if the screen had changed
+        g_texts.erase(std::remove_if(g_texts.begin(), g_texts.end(), [](const Text& t) { return t.text == "CUSTOMIZING"; }), g_texts.end());
+    SliderValues();
+    Shop(title_now);
     std::vector<uint32_t> screen;
     for (const Text& t : g_texts) screen.push_back(t.element);
     // the same screen: nothing new but what came and went lately (a blinking caret), and at most two gone (a glow)
@@ -475,12 +639,12 @@ void Finish() {
     std::stable_sort(lines.begin(), lines.end(), [](const Text* a, const Text* b) { return a->y < b->y; });
     std::string words;
     for (size_t i = 0; i < lines.size(); i++)  // each line once (a glow draws one twice)
-        if (std::none_of(lines.begin(), lines.begin() + std::ptrdiff_t(i), [&](const Text* u) { return u->text == lines[i]->text; }))
-            words += (words.empty() ? "" : " ") + lines[i]->text;
+        if (lines[i]->text.find_first_not_of(" \n\r") != std::string::npos && std::none_of(lines.begin(), lines.begin() + std::ptrdiff_t(i), [&](const Text* u) { return u->text == lines[i]->text; }))
+            words += (words.empty() ? "" : " ") + Words(lines[i]->text);
     if (!lines.empty())  // the box's heading, plain text just over its words (CONFIRM QUIT)
         for (const Text& t : g_texts)
             if (t.flags == 0 && !t.text.empty() && t.y < lines.front()->y && lines.front()->y - t.y < 40 && t.x > 0) {
-                words = t.text + ". " + words;
+                if (words.compare(0, t.text.size(), t.text) != 0) words = t.text + ". " + words;
                 break;
             }
     const Text* message = lines.empty() ? nullptr : lines.back();
@@ -488,6 +652,7 @@ void Finish() {
         g_box.clear();
         g_message.clear();
         g_said_message.clear();
+        g_new_message.clear();  // gone before it was said
     } else if (g_box.empty() || words != g_message) {
         g_box.clear();
         std::set<uint32_t> before(g_last_screen.begin(), g_last_screen.end());
@@ -496,6 +661,8 @@ void Finish() {
         g_message = words;
         g_cursor = 0;
     }
+    g_box_choices = false;
+    for (const Text& t : g_texts) g_box_choices |= !g_box.empty() && t.flags == 1 && !t.text.empty() && g_box.count(t.element) && t.y >= kTabs && t.y <= kLegends;
     if (!g_message.empty() && g_message != g_said_message) g_new_message = g_message;
 
     {   // the title; a screen without one forgets it, so a screen come back to says it again (GAME PAUSED)
@@ -519,6 +686,23 @@ void Finish() {
         for (const Text& t : g_texts)
             if (IsTitle(t) && t.text == sub) sub.clear();  // USER SELECT says it twice
         if (!sub.empty() && sub != g_tab) g_new_tab = sub;
+    }
+    // the part of Game Face II a page is for, on a bar over its list (HAIR/SKIN, LOWER BODY): "LENGTH" alone says little
+    {
+        static std::string part_said, part_was;
+        static int part_frames = 0;
+        std::string part;
+        if (making && g_box.empty())
+            for (const Text& t : g_texts)
+                if (t.flags == 0 && t.y >= kTabs && t.y < 100 && t.x > 0 && t.x < 145 && !t.text.empty()) { part = t.text; break; }
+        part_frames = part == part_was ? part_frames + 1 : 0;
+        part_was = part;
+        if (!making) part_said.clear();
+        if (!part.empty() && part != part_said && part_frames >= 3) {
+            part_said = g_new_tab = part;
+            g_said.clear();  // its row again after it
+            g_new_row.clear();
+        }
     }
     // the picture marking the row gone a while on the same screen: the list has let go (A in Options' list gives the
     // focus back to the tabs), so the tab is said again and the row will be when it comes back
@@ -628,13 +812,52 @@ void Finish() {
     if (typing && !g_key.empty()) g_said = {KeyName(g_key)};  // where typing leaves the highlight was just said as typed
     if (!std::isnan(y) && !(typing && !g_key.empty())) {
         std::vector<std::string> row = g_key.empty() ? Row(y) : std::vector<std::string>{KeyName(g_key)};
+        std::string about, cash, next;  // ATTRIBUTES: what the chosen one does, and the money left
+        if (making && !row.empty()) {
+            if (title_now == "CREATE-A-SWING" && g_box.empty() && SwingPart(y)) {
+                row[0] = std::string(SwingPart(y)) + ", " + row[0];
+                const Picture* mark = nullptr;  // its value: the red mark on its bar, 80 wide from 203 on the chosen row
+                for (const Picture& p : g_pictures)
+                    if (p.colour == 0xFF6464C8 && std::fabs(p.y - y) < 8 && (!mark || std::fabs(p.y - y) < std::fabs(mark->y - y))) mark = &p;
+                if (mark) row.push_back(std::to_string(std::clamp(int(std::lround((mark->x - 203) / 0.8f)), 0, 100)) + "%");
+            }
+            const bool points = title_now == "ATTRIBUTES" ||  // also a tab of GAME FACE II
+                                std::any_of(g_texts.begin(), g_texts.end(), [](const Text& t) { return t.text.rfind("CASH FOR NEXT POINT", 0) == 0; });
+            if (points && g_box.empty())
+                for (const Text& t : g_texts) {
+                    if (t.flags == 1 && t.x == 0 && !t.text.empty() && t.text.back() == '.') about = t.text;
+                    if (t.flags == 0 && t.x == 0 && t.text[0] == '$') (cash.empty() ? cash : next) = t.text;
+                }
+            // a row newly come to holds still a moment first, as its value is drawn a few frames after its label
+            static std::vector<std::string> held;
+            static int held_frames = 0;
+            std::vector<std::string> now = row;
+            now.push_back(about), now.push_back(cash);
+            held_frames = now == held ? held_frames + 1 : 0;
+            held = now;
+            const bool come = g_said.empty() || row[0] != g_said[0];
+            if (come && title_now == "CREATE-A-SWING" && held_frames < 8) row.clear();  // the bar grows as its row is chosen
+            else if (held_frames < (come && row.size() == 1 ? 10 : come || !about.empty() ? 4 : 0)) row.clear();
+        }
         if (!row.empty() && row != g_said) {
             std::string line;
+            static std::string cash_said;
+            const bool come = g_said.empty() || row[0] != g_said[0];
             if (row.size() == g_said.size() && row.size() > 1 && row[0] == g_said[0]) {
                 for (size_t i = 1; i < row.size(); i++)  // the same setting: its new value
                     if (row[i] != g_said[i]) line += (line.empty() ? "" : ", ") + row[i];
             } else {
                 for (const std::string& s : row) line += (line.empty() ? "" : ", ") + s;
+            }
+            if (come && !about.empty()) line += ". " + about;
+            if (!cash.empty() && cash != cash_said) line += (std::ispunct(uint8_t(line.back())) && line.back() != '%' ? " cash " : ", cash ") + cash;
+            static std::string next_said, hinted;
+            if (!next.empty() && next != next_said) line += ", next point " + next, next_said = next;
+            if (!cash.empty()) cash_said = cash;
+            if (making && g_box.empty() && hinted != title_now) {  // the page's buttons that are not Enter or back, once
+                hinted = title_now;
+                if (title_now == "GAMEFACE II") line += ". " + KeyFor("X", "C") + ", slider to its lowest or highest. " + KeyFor("WHITE", "Q") + ", randomize";
+                if (title_now == "CREATE-A-SWING") line += ". " + KeyFor("X", "C") + ", restore default. " + KeyFor("Y", "V") + ", randomize";
             }
             g_said = row;
             g_new_row = keyboard_new ? "Keyboard, " + line : line;
@@ -650,7 +873,7 @@ void Finish() {
     std::string block;
     if (g_changing && g_still >= kStill) {
         g_changing = false;
-        if (!g_spoke && g_new_title.empty() && g_new_tab.empty() && g_new_message.empty() && g_new_row.empty()) {
+        if (!g_spoke && g_new_shop.empty() && g_new_title.empty() && g_new_tab.empty() && g_new_message.empty() && g_new_row.empty()) {
             std::vector<std::string> lines;
             // The tutorial's panel, top left ("LESSON 5", "50% POWER", its tip), comes back after every shot: each of
             // its lines is said once a lesson, and the next lesson's too, which reuses the same text elements.
@@ -696,16 +919,28 @@ void Finish() {
         }
 
     // spoken once the screen holds still: title, tab, message, row
-    if ((g_still >= kStill || (!g_changing && g_still > 0)) && !tab_moving) {
+    // (a page's name, or a box's words, waits a moment for the row that goes with it, which would cut it off)
+    static int waited = 0;
+    bool wait = false;
+    if (!g_new_title.empty() || !g_new_tab.empty() || !g_new_message.empty()) {
+        if (g_new_row.empty() && g_new_shop.empty() && (making || g_in_shop || g_box_choices)) wait = ++waited < 40;
+    } else waited = 0;
+    if ((g_still >= kStill || (!g_changing && g_still > 0)) && !tab_moving && !wait) {
         std::string say;
         auto add = [&](const std::string& s) {
             if (!s.empty()) say += (say.empty() ? "" : std::ispunct(uint8_t(say.back())) ? " " : ". ") + s;
         };
         if (!g_new_title.empty()) add(g_title = g_new_title);
         if (!g_new_tab.empty()) add(g_tab = g_new_tab);
-        if (!g_new_message.empty()) add(g_said_message = g_new_message);
+        if (!g_new_message.empty()) {
+            g_said_message = g_new_message;
+            const std::string head = g_title + ". ";  // "USER CHOICE. ..." on the page USER CHOICE: once
+            add(!say.empty() && !g_title.empty() && g_new_message.rfind(head, 0) == 0 ? g_new_message.substr(head.size()) : g_new_message);
+        }
         add(g_new_row);
+        add(g_new_shop);
         add(block);
+        g_new_shop.clear();
         g_new_title.clear();
         g_new_tab.clear();
         g_new_message.clear();

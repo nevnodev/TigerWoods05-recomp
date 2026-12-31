@@ -56,6 +56,18 @@ static const char* get_xbox_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
 #define XBOX_BYTES_PER_SECTOR       512u
 #define XBOX_SECTORS_PER_CLUSTER    32u      /* 512 * 32 = 16384 */
 
+/* A console's drive changes only when the game writes to it. The host's free
+ * space changes all the time, and Tiger Woods 2005's save box starts its check
+ * over at every change, so it never held still to be answered. Report a drive
+ * of 16 GB with 8 free unless the host has less. */
+static void steady_free_space(PXBOX_FILE_FS_SIZE_INFORMATION info)
+{
+    if (info->TotalAllocationUnits.QuadPart > 1048576)
+        info->TotalAllocationUnits.QuadPart = 1048576;
+    if (info->AvailableAllocationUnits.QuadPart > 524288)
+        info->AvailableAllocationUnits.QuadPart = 524288;
+}
+
 /* ======================================================================== */
 /* Shared by both backends. kernel_bridge.c calls xbox_LastFileError()
  * unconditionally, so defining it only under _WIN32 leaves every POSIX link
@@ -775,6 +787,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                 info->TotalAllocationUnits.QuadPart = total_bytes.QuadPart / cs;
                 info->AvailableAllocationUnits.QuadPart = free_bytes.QuadPart / cs;
+                steady_free_space(info);
             } else {
                 info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
                 info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
@@ -1758,6 +1771,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
                 ULONGLONG avail = (ULONGLONG)vfs.f_bavail * vfs.f_frsize;
                 info->TotalAllocationUnits.QuadPart = total / cs;
                 info->AvailableAllocationUnits.QuadPart = avail / cs;
+                steady_free_space(info);
             } else {
                 info->TotalAllocationUnits.QuadPart = 1048576;
                 info->AvailableAllocationUnits.QuadPart = 524288;

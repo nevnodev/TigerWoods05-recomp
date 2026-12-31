@@ -114,6 +114,8 @@ std::string Words(std::string s) {
     s = std::regex_replace(s, range, "$1 to $2 percent");
     s = std::regex_replace(s, pct, "$1 percent");
     s = std::regex_replace(s, nth, "$1$2");
+    static const std::regex one_foot("\\b1 feet"), one_yard("\\b1 yards");
+    s = std::regex_replace(std::regex_replace(s, one_foot, "1 foot"), one_yard, "1 yard");
     return Lower(s);
 }
 
@@ -190,19 +192,29 @@ bool IsHud(const std::string& t, float x, float y) {
     if (g_hud_up && (t.rfind("AIM:", 0) == 0 || t.rfind("CADDY TIP", 0) == 0 || t.rfind("Tiger Vision", 0) == 0 ||
                      t.find("READING GREEN") != std::string::npos || (x >= 380 && y >= 295 && y <= 345)))
         return true;
-    if (y >= 380 && y <= 410 && (x < 250 || x > 330) && t.find("TO PIN") == std::string::npos)
-        return true;  // bottom: club, distance, type, lie, wind (but not a shot's result, "16 FEET TO PIN")
+    if (y >= 380 && y <= 410 && (x < 250 || x > 330)) return true;  // bottom: club, distance, type, lie, wind
     static const std::regex top("^(\\d+(ST|ND|RD|TH|st|nd|rd|th)( shot)?|\\d+ yds|PAR \\d|HCP \\d+|E|[+-]\\d+)$");
     if (y >= 28 && y <= 58) return true;  // the top panels: the player's and the hole's, and the money
     (void)top;
-    static const std::regex aim("^\\d+ ?ft$");
-    if (y < 200 && std::regex_match(t, aim)) return true;                   // the aim marker's height
+    static const std::regex aim("^\\d+ ?(ft|in)$");
+    if (y < 260 && std::regex_match(t, aim)) return true;                   // the aim marker's height
     return false;
+}
+
+// A shot's result, which Landed says, and the aim marker's height before the HUD is up
+bool IsResult(const std::string& t, float x, float y) {
+    if (!GolfOn()) return false;
+    if (x < 200 && y >= 360 && y <= 390 && (Has(t, "YARD") || Has(t, "FEET") || Has(t, "FOOT") || Has(t, "INCH"))) return true;
+    if (x < 60 && y >= 290 && y <= 310 && t == "REPLAY") return true;
+    static const std::regex aim("^\\d+ ?(ft|in)$");
+    return y > 60 && y < 260 && std::regex_match(t, aim);
 }
 
 void Putting(const Hud& h);  // below
 void Aiming(const Hud& h);
 void ShotEnd();
+void Landed(const std::vector<HudText>& texts);
+void LearnLie(const Hud& h);
 std::atomic<bool> g_stance_reset{false}, g_aim_reset{false}, g_stance_busy{false}, g_panel{false}, g_vision_asked{false};
 std::atomic<int> g_stance_said{99};  // a new place for the ball, to say with the distance it gives
 
@@ -233,15 +245,9 @@ bool Frame(const std::vector<HudText>& texts) {
         bool m = false;
         for (const HudText& t : texts) m = m || t.text == "MULLIGAN";
         if (g_mulligan && !m && g_mulligan_taken.exchange(false)) pending_full = true, still = 0;
-        static bool result = false;  // "167 YARDS" under the shot's line: the ball is at rest
-        bool r = false;
-        for (const HudText& t : texts)
-            r = r || (t.y >= 360 && t.y <= 375 && t.x < 200 &&
-                      (Has(t.text, " YARDS") || Has(t.text, " FEET") || Has(t.text, " FOOT") || t.text == "INCHES"));
-        (void)r;  // (the ball's place is only updated at the next address: ShotEnd waits for that)
-        result = r;
         g_mulligan = m;
     }
+    Landed(texts);
     const HudText* club = nullptr;
     for (const HudText& t : texts)
         if (t.y >= 383 && t.y <= 393 && t.x < 150 && IsClub(t.text)) club = &t;
@@ -265,12 +271,12 @@ bool Frame(const std::vector<HudText>& texts) {
         else if (t.y >= 383 && t.y <= 393 && t.x >= 400) h.lie = t.text;
         else if (t.y >= 398 && t.y <= 408 && t.x >= 400) h.quality = t.text;
         else if (std::regex_match(t.text, nth_shot)) h.shot = t.text;
-        else if (std::regex_match(t.text, yds) || (t.y < 60 && std::regex_match(t.text, aim))) h.to_pin = t.text;  // feet on a green
+        else if (std::regex_match(t.text, yds) || (t.y < 60 && t.x < 200 && std::regex_match(t.text, aim))) h.to_pin = t.text;  // feet on a green
         else if (std::regex_match(t.text, par)) h.par = t.text;
         else if (std::regex_match(t.text, hcp)) h.hcp = t.text;
         else if (t.y < 60 && std::regex_match(t.text, hole)) h.hole = t.text;
         else if (t.y < 60 && std::regex_match(t.text, score)) h.score = t.text;
-        else if (t.y >= 60 && t.y < 200 && std::regex_match(t.text, aim)) h.aim = t.text;
+        else if (t.y < 260 && std::regex_match(t.text, aim)) h.aim = t.text;
     }
     {   // the caddy's tip box: its lines top to bottom ("AIM: 1 IN RIGHT", "3 FT 1 IN LONG"), not the Tiger Vision count
         std::vector<const HudText*> box;
@@ -325,6 +331,7 @@ bool Frame(const std::vector<HudText>& texts) {
                              now.quality.c_str(), now.shot.c_str(), now.to_pin.c_str(), now.score.c_str(), now.hole.c_str(),
                              now.par.c_str(), now.aim.c_str());
     lk.unlock();
+    LearnLie(now);
     Putting(now);
     Aiming(now);
     return true;
@@ -914,6 +921,80 @@ void ShotEnd() {
     if (al < 0.01f) return;
     const float along = (mx * ax + mz * az) / al, off = (ax * mz - az * mx) / al;
     if (g_dump) std::fprintf(stderr, "[ACCESS] golf: shot went %.1f yds, %.2f yds right of the line\n", along, off);
+}
+
+// ---- where a shot came to rest -----------------------------------------------------------------------------------
+//
+// The game writes "258 YARDS" and, but for a drive, "7 FEET TO PIN" once a ball is at rest, whoever hit it, and shows
+// the rest: whose it was, the lie, the side. Each golfer's ball is in the game's data, its place and what it lies on.
+
+namespace {
+constexpr uint32_t kBallRecord = 0x003A4014, kRecordSize = 0xF38, kRecordLie = 0x6C, kHoleAt = 0x0039BE28;
+std::string g_lies[16] = {"tee", "fairway", "", "light rough", "medium rough", "", "sand", "", "buried", "green"};  // the others as the HUD names them
+
+uint32_t LieCode(int golfer) {
+    uint32_t v;
+    std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(g_xbox_mem_offset) + kBallRecord + golfer * kRecordSize + kRecordLie), sizeof v);
+    return v;
+}
+
+int BallOwner(const Vec& ball) {  // whose ball is there, or -1
+    for (int i = 0; i < 4; ++i)
+        if (const Vec r = Guest(kBallRecord + i * kRecordSize); std::hypot(r.x - ball.x, r.z - ball.z) < 0.3f) return i;
+    return -1;
+}
+
+bool Sane(const Vec& v) { return std::isfinite(v.x) && std::isfinite(v.z) && std::fabs(v.x) < 5000 && std::fabs(v.z) < 5000; }
+}  // namespace
+
+void LearnLie(const Hud& h) {
+    const Vec b = Guest(kBallAt);
+    const int who = BallOwner(b);
+    if (who < 0 || h.lie.empty()) return;
+    const uint32_t code = LieCode(who);
+    if (code < 16) g_lies[code] = LieName(h.lie);
+    const Vec hole = Guest(kHoleAt);
+    if (g_dump) std::fprintf(stderr, "[ACCESS] golf: golfer %d on lie %u is %s, hole %.1f yds (%s)\n", who, code, h.lie.c_str(), std::hypot(hole.x - b.x, hole.z - b.z), h.to_pin.c_str());
+}
+
+void Landed(const std::vector<HudText>& texts) {
+    static std::string name, prev;
+    static int still = 0;
+    static bool done = false;
+    std::string went, left;
+    const HudText* top = nullptr;
+    for (const HudText& t : texts) {
+        if (t.y >= 30 && t.y <= 40 && t.x < 150 && t.text.size() > 2 && (!top || t.x < top->x)) top = &t;
+        if (t.x >= 200) continue;
+        const bool length = Has(t.text, "YARD") || Has(t.text, "FEET") || Has(t.text, "FOOT") || Has(t.text, "INCH");
+        if (t.y >= 360 && t.y <= 375 && length) went = t.text;
+        if (t.y >= 378 && t.y <= 392 && Has(t.text, "TO PIN")) left = t.text.substr(0, t.text.find(" TO PIN"));
+    }
+    if (top) name = top->text;
+    if (went.empty()) {
+        prev.clear(), still = 0, done = false;
+        return;
+    }
+    still = went + left == prev ? still + 1 : 0;
+    prev = went + left;
+    if (done || still < 6) return;
+    done = true;
+    const Vec ball = Guest(kLiveBall), hole = Guest(kHoleAt);
+    const int who = BallOwner(ball);
+    std::string s = who > 0 ? (name.empty() ? "other golfer" : name) + ": " : "";
+    s += Lower(went);
+    if (who == 0 && g_shot_out && Has(went, "YARD")) {  // across the line it was aimed on
+        const float ax = g_shot_aim.x - g_shot_from.x, az = g_shot_aim.z - g_shot_from.z, al = std::hypot(ax, az);
+        const int off = al < 1 ? 0 : static_cast<int>(std::lround((ax * (ball.z - g_shot_from.z) - az * (ball.x - g_shot_from.x)) / al));
+        if (std::abs(off) >= 3) s += ", " + std::to_string(std::abs(off)) + (off > 0 ? " yards right" : " yards left") + " of your aim";
+    }
+    if (who >= 0)
+        if (const uint32_t code = LieCode(who); code < 16 && !g_lies[code].empty()) s += ", " + g_lies[code];
+    if (left.empty() && who >= 0 && Sane(ball) && Sane(hole))
+        if (const float d = std::hypot(hole.x - ball.x, hole.z - ball.z); d > 20 && d < 700) left = std::to_string(std::lround(d)) + " yards";
+    if (!left.empty()) s += ", " + Lower(left) + " to the hole";
+    AccessSay(s);
+    if (g_dump) std::fprintf(stderr, "[ACCESS] golf: landed, golfer %d lie %u at %.1f %.1f, %s; %s\n", who, who < 0 ? 99 : LieCode(who), ball.x, ball.z, went.c_str(), left.c_str());
 }
 
 void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bool& changed) {
