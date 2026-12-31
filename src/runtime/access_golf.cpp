@@ -13,6 +13,7 @@
 //   [ / ]              shot type
 //   /                  the putter
 //   left / right       aim (the pad's d-pad, as ever)
+//   up / down, E       the ball forward / back in the stance (Black's panel and the stick), E locks it there
 //   left mouse held    TrueSwing: pull the mouse back for the backswing, push it forward to swing
 //   I, H               say the shot again, say the hole
 //   M                  the mulligan, on a shot's result
@@ -198,7 +199,7 @@ void Putting(const Hud& h);  // below
 void Aiming(const Hud& h);
 void ShotEnd();
 std::atomic<bool> g_stance_reset{false}, g_aim_reset{false}, g_stance_busy{false}, g_panel{false}, g_vision_asked{false};
-std::atomic<int> g_stance_said{-1};  // a new place for the ball, to say with the distance it gives
+std::atomic<int> g_stance_said{99};  // a new place for the ball, to say with the distance it gives
 
 bool Frame(const std::vector<HudText>& texts) {
     if (!GolfOn()) return false;
@@ -298,13 +299,13 @@ bool Frame(const std::vector<HudText>& texts) {
     g_hud = now;
     std::string say;
     const bool new_shot = pending_full || now.shot != g_said.shot || now.to_pin != g_said.to_pin;
-    const int stance = g_stance_said.exchange(-1);
-    if (stance >= 0) say = std::string(stance == 1 ? "higher shot" : stance == 2 ? "lower shot" : "normal shot") + ", " + (new_shot ? "" : Words(now.dist));
+    const int stance = g_stance_said.exchange(99);
+    if (stance != 99) say = std::string(stance > 0 ? "locked, higher shot" : stance < 0 ? "locked, lower shot" : "locked, normal shot") + ", " + (new_shot ? "" : Words(now.dist));
     if (new_shot) {
         if (now.hole != g_said.hole && !now.hole.empty()) say += HoleLine(now) + ". ";
         say += Full(now);
         pending_full = false;
-    } else if (stance < 0) {
+    } else if (stance == 99) {
         if (now.club != g_said.club || now.dist != g_said.dist || now.type != g_said.type) say = ShotLine(now);
         if (now.wind != g_said.wind) say += (say.empty() ? "" : ". ") + WindWords(now.wind);
         if (now.lie != g_said.lie) say += (say.empty() ? "" : ". ") + LieName(now.lie);
@@ -559,9 +560,10 @@ struct Tone {
 int g_shape = 0;              // the next full shot's curve: -1 a draw (left), 1 a fade (right)
 int g_boost_taps = 0;         // Shift tapped in this backswing, and those not yet passed on to White
 int g_boost_due = 0;
-int g_stance = 0;             // where the ball is in the stance: 0 middle, 1 forward (high), 2 back (low)
-int g_stance_step = 0;        // open the panel, hold the stick, close it, let go
-int g_stance_go = 0;          // presses of E waiting
+int g_stance = 0;             // where the ball is in the stance, the three places the game has: 0 middle, 1 forward (high), -1 back (low)
+int g_stance_step = 0;        // open the panel, the player moves the ball, close it, let go
+bool g_stance_open = false;   // up, down or E: open the panel
+bool g_stance_lock = false;   // E with it open: lock the ball there
 int g_to_putter = 0;          // presses of club down left to reach the putter
 bool g_mouse_swing = false;   // left button held on a course
 float g_mouse_y = 0, g_mouse_x = 0;
@@ -668,6 +670,20 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
         }
         return down;
     }
+    // the ball in the stance: up and down move it (the panel opens for them), E locks it
+    if ((key == SDLK_UP || key == SDLK_DOWN || key == SDLK_E || key == SDLK_SPACE) && (g_stance_busy || (key != SDLK_SPACE && HudUp()))) {
+        if (Has([] { std::lock_guard hl(g_lock); return g_hud.club; }(), "PUTTER")) return key == SDLK_E && down;  // (a putt's arrows are its target)
+        if (!down || repeat) return down;
+        std::lock_guard lk(g_in);
+        if (key == SDLK_SPACE) Say("press E to lock the ball first");
+        else if (key == SDLK_E && g_stance_busy) g_stance_lock = true;
+        else if (!g_stance_lock) {
+            g_stance_open = true;
+            if (key != SDLK_E) g_stance = std::clamp(g_stance + (key == SDLK_UP ? 1 : -1), -1, 1);
+            Say(g_stance > 0 ? "ball forward" : g_stance < 0 ? "ball back" : "ball in the middle");
+        }
+        return true;
+    }
     if (!HudUp()) return false;
     const bool digit = key >= SDLK_0 && key <= SDLK_9;
     switch (key) {
@@ -680,9 +696,6 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
         break;
     case SDLK_V:  // Tiger Vision, on a green
         if (!Has([] { std::lock_guard hl(g_lock); return g_hud.club; }(), "PUTTER")) return false;
-        break;
-    case SDLK_E:  // the ball's place in the stance; its game panel left open by a bare press of Black eats the swing
-        if (Has([] { std::lock_guard hl(g_lock); return g_hud.club; }(), "PUTTER")) return false;
         break;
     case SDLK_SPACE: case SDLK_COMMA: case SDLK_PERIOD: case SDLK_LEFTBRACKET: case SDLK_RIGHTBRACKET:
     case SDLK_SLASH: case SDLK_I: case SDLK_H: case SDLK_C: case SDLK_T:
@@ -712,7 +725,6 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
         break;
     }
     case SDLK_V: g_pulses.push_back({0, kWhite, 1.8f}); g_vision_asked = true; break;
-    case SDLK_E: g_stance_go = std::min(g_stance_go + 1, 2); break;
     case SDLK_COMMA: Push(kDpadDown); break;
     case SDLK_PERIOD: Push(kDpadUp); break;
     case SDLK_LEFTBRACKET: Push(0, kX); break;
@@ -818,7 +830,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             std::remove(keys_file);
             for (size_t i = 0; i < n; i++)
                 if (buf[i] >= ' ') {
-                    const bool taken = OnKey(buf[i] == '^' ? static_cast<int>(SDLK_LSHIFT) : buf[i], true, false, 0);
+                    const bool taken = OnKey(buf[i] == '^' ? static_cast<int>(SDLK_LSHIFT) : buf[i] == '>' ? static_cast<int>(SDLK_UP) : buf[i] == '<' ? static_cast<int>(SDLK_DOWN) : buf[i], true, false, 0);
                     std::fprintf(stderr, "[ACCESS] golf: test key '%c' %s\n", buf[i], taken ? "taken" : "passed on");
                 }
         }
@@ -827,7 +839,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         g_swing_go = false;
         g_mouse_swing = false;
         g_to_putter = 0;
-        g_stance_go = 0;
+        g_stance_open = g_stance_lock = false;
         g_stance_busy = false;
     }
     if (g_stance_reset.exchange(false)) g_stance = g_shape = 0;
@@ -868,19 +880,23 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             if (std::chrono::duration<float>(now - trace_last).count() > 1.5f) std::fclose(trace), trace = nullptr;
         }
     }
+    if (phase == Phase::Stance && (buttons & 0x0010)) {  // START: the pause menu must not find the stick held
+        AccessSay("ball position closed");
+        phase = Phase::Idle;
+        g_stance = 0;
+        g_stance_open = g_stance_lock = false;
+        g_stance_busy = false;
+    }
     switch (phase) {
     case Phase::Idle:
-        if (g_stance_go > 0 && HudUp()) {
-            g_stance_go--;
-            g_stance = (g_stance + 1) % 3;
-            Say(g_stance == 1 ? "ball forward" : g_stance == 2 ? "ball back" : "ball in the middle");
+        if (g_stance_open && HudUp()) {
             g_stance_busy = true;  // the shot's line waits for the new distance
             phase = Phase::Stance;
             g_stance_step = 0;
             start = now;
             break;
         }
-        g_stance_go = 0;
+        g_stance_open = g_stance_lock = false;
         if (g_swing_go && HudUp()) {
             g_swing_go = false;
             power = g_power / 100.f;
@@ -948,11 +964,18 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         break;
     case Phase::Stance: {  // each step waits for the panel itself: a press the game missed is made again
         const bool open = g_panel;
-        if (g_stance_step == 0 ? open : g_stance_step == 1 ? t >= 0.5f : g_stance_step == 2 ? !open : t >= 0.3f) g_stance_step++, start = now;
-        else if (t > 4) g_stance_step = 4;
+        static Clock::time_point seen;
+        if (open) seen = now;
+        const bool gone = std::chrono::duration<float>(now - seen).count() > 0.7f;
+        if (g_stance_step == 0 && t > 4) AccessSay("the ball can't be moved now"), g_stance = 0, g_stance_step = 5;
+        else if (g_stance_step == 1 && gone) AccessSay("ball position closed"), g_stance = 0, g_stance_step = 5;  // a pause, say
+        else if (g_stance_step == 0 ? open : g_stance_step == 1 ? g_stance_lock && t >= 0.4f : g_stance_step == 2 ? !open || t > 4 : t >= 0.3f)
+            g_stance_step++, start = now;
         if (g_stance_step >= 4) {
             phase = Phase::Idle;
-            if (g_stance_go == 0) g_stance_said = g_stance, g_stance_busy = false;
+            g_stance_open = g_stance_lock = false;
+            if (g_stance_step == 4) g_stance_said = g_stance;
+            g_stance_busy = false;
         }
         break;
     }
@@ -1004,7 +1027,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     switch (phase) {
     case Phase::Stance:  // Black opens BALL POSITION, the stick holds a place in it (it springs back), Black keeps it
         if ((g_stance_step == 0 || g_stance_step == 2) && std::fmod(tt, 0.8f) < 0.12f) analog[kBlack] = 255;
-        ly = g_stance_step == 0 || g_stance == 0 ? 0 : g_stance == 1 ? 32767 : -32767;
+        ly = g_stance_step == 0 || (g_stance_step == 1 && !g_panel) ? 0 : static_cast<int16_t>(32767 * g_stance);
         lx = 0;
         changed = true;
         break;
