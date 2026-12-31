@@ -20,6 +20,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* POSIX: called when the title has closed a file it could write (removed 0)
+ * or has deleted one or renamed it away (removed 1). */
+void (*g_xbox_file_hook)(const char *host_path, int removed);
+
 void (*g_xbox_read_hook)(const char *host_path, unsigned long long offset,
                          unsigned long length) = NULL;
 
@@ -1483,11 +1487,20 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
-        overwrite_settle(w32_handle_fd(Handle));
+        const int fd = w32_handle_fd(Handle);
+        char written[MAX_PATH] = "";
+        overwrite_settle(fd);
+        if (g_xbox_file_hook && fd >= 0 && (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
+            const char *p = w32_handle_path(Handle);
+            if (p)
+                snprintf(written, sizeof(written), "%s", p);
+        }
         /* Before CloseHandle: once the object is freed its address can come
          * back as the next handle, which must not inherit this search. */
         xbox_dir_context_drop(Handle);
         CloseHandle(Handle);
+        if (written[0] && g_xbox_file_hook)
+            g_xbox_file_hook(written, 0);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_HANDLE;
@@ -1499,7 +1512,11 @@ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", host_path);
-    if (unlink(host_path) == 0) return STATUS_SUCCESS;
+    if (unlink(host_path) == 0) {
+        if (g_xbox_file_hook)
+            g_xbox_file_hook(host_path, 1);
+        return STATUS_SUCCESS;
+    }
     if (rmdir(host_path)  == 0) return STATUS_SUCCESS;
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
@@ -1654,7 +1671,10 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                 const char* p = w32_handle_path(FileHandle);
                 if (p) {
                     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", p);
-                    unlink(p);
+                    if (unlink(p) != 0)
+                        rmdir(p);
+                    else if (g_xbox_file_hook)
+                        g_xbox_file_hook(p, 1);
                 }
             }
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1740,6 +1760,10 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
                     src, dst, strerror(e));
             fflush(stderr);
             return errno_to_status(e);
+        }
+        if (g_xbox_file_hook) {
+            g_xbox_file_hook(src, 1);
+            g_xbox_file_hook(dst, 0);
         }
     }
     fprintf(stderr, "  [FILE] rename %s -> %s\n", src, dst);

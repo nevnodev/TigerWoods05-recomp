@@ -265,8 +265,10 @@ void Step() {
 
 }  // namespace access_typing
 
+void tw_save_menu_step();   // save_menu.cpp
 extern "C" void sub_00112E30_gen(void);
 extern "C" void sub_00112E30(void) {  // the menus' step
     access_typing::Step();
+    tw_save_menu_step();
     sub_00112E30_gen();
 }

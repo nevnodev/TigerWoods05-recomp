@@ -138,7 +138,9 @@ add_library(tw05_runtime OBJECT
     src/runtime/access_typing.cpp
     src/runtime/access_golf.cpp
     src/runtime/xonline_signin.cpp
+    src/runtime/save_menu.cpp
     src/runtime/save_sign.cpp
+    src/runtime/plain_saves.cpp
     src/runtime/xonline_offline.cpp
     src/runtime/title_glue.cpp
     src/runtime/rte_calendar.cpp

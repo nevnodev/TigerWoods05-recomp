@@ -110,7 +110,8 @@ TigerWoods05/
 On Linux the file window needs `xdg-desktop-portal` or `zenity`, which most desktops have. Without
 them, name the image: `./tw2005 "path/to/image.iso"`.
 
-Saves are kept in `saves/`. To update, unpack the new version over the old one; keep your own
+Saves are kept in `saves/`, on macOS and Linux as one plain file each (`User 1.sav`), with the versions before in
+`saves/backups/`. To keep them elsewhere, such as in a synced folder, put its path in `save_folder.txt` beside the game. To update, unpack the new version over the old one; keep your own
 `tw2005.env` if you changed any settings.
 
 ## Android

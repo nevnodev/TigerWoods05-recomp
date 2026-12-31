@@ -30,6 +30,7 @@
 #include <SDL3/SDL.h>
 
 #include "runtime/disc_setup.h"
+#include "runtime/plain_saves.h"
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
 #endif
@@ -309,6 +310,9 @@ void *guest_thread(void *) {
     std::printf("[BOOT] entering xbe_entry_point (esp=0x%08X)\n", g_esp);
     xbe_entry_point();
     std::printf("[BOOT] guest returned\n");
+#if defined(TW05_PLAIN_SAVES)
+    tw_plain_saves_end();
+#endif
     std::fflush(stdout);
     std::_Exit(0);
 }
@@ -374,7 +378,11 @@ int main(int argc, char **argv) {
 
     // All 145 imported ordinals resolve in the bridge's canonical table.
     xbox_kernel_init();
+#if defined(TW05_PLAIN_SAVES)   // the Xbox's own layout is only a scratch copy (plain_saves.cpp)
+    const std::string game_s = game_dir.string(), save_s = tw_plain_saves_begin(save_dir, argc <= 2).string();
+#else
     const std::string game_s = game_dir.string(), save_s = save_dir.string();
+#endif
     xbox_path_init(game_s.c_str(), save_s.c_str());
     {
         const char *mods = std::getenv("TW05_MODS_DIR");

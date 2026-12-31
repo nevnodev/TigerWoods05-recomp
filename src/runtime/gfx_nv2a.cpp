@@ -18,6 +18,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "plain_saves.h"
 #include "tex_replace.h"
 #include "settings.h"
 #include "ui_upscale.h"
@@ -4125,6 +4126,9 @@ void host_window_main() {
             std::fprintf(stderr, "[GFX] window closed: exiting\n");
             tw_settings_save();
             recomp_exit_hook_run("window");
+#if defined(TW05_PLAIN_SAVES)
+            tw_plain_saves_end();
+#endif
             tw_async_log_drain();   // _Exit would lose the line above
             std::_Exit(0);
         case SDL_EVENT_WINDOW_FOCUS_LOST:

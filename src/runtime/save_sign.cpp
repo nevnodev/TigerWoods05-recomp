@@ -139,6 +139,15 @@ bool read_file(const fs::path &p, std::vector<uint8_t> &out) {
 
 }  // namespace
 
+// Whether a save's checksum and signature both hold (plain_saves.cpp).
+bool tw_save_intact(const uint8_t *d, size_t size) {
+    if (size <= 24) return false;
+    uint32_t have;
+    std::memcpy(&have, d + size - 24, 4);
+    return have == title_crc(d, size - 24) &&
+           std::memcmp(hmac_sha1(kSignatureKey, sizeof kSignatureKey, d, size - 20).data(), d + size - 20, 20) == 0;
+}
+
 // Returns the number of files re-signed.
 extern "C" int tw_saves_resign(const char *save_root) {
     if (env_off("RECOMP_BYPASS_HMAC")) return 0;

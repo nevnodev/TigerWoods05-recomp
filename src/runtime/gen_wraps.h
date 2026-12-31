@@ -270,6 +270,17 @@ void (sub_00115230)(void);
 #define TW05_WRAP_00112E30_void sub_00112E30_gen(void)
 #define TW05_WRAP_00112E30_ (sub_00112E30)()
 void (sub_00112E30)(void);
+/* sub_00097E40 (recomp_0009.c): a text of the game's by number, and
+ * sub_00119990 (recomp_0022.c): the question where to save. save_menu.cpp words
+ * the saving messages for a computer and answers that question. */
+#define sub_00097E40(x) TW05_WRAP_00097E40_##x
+#define TW05_WRAP_00097E40_void sub_00097E40_gen(void)
+#define TW05_WRAP_00097E40_ (sub_00097E40)()
+void (sub_00097E40)(void);
+#define sub_00119990(x) TW05_WRAP_00119990_##x
+#define TW05_WRAP_00119990_void sub_00119990_gen(void)
+#define TW05_WRAP_00119990_ (sub_00119990)()
+void (sub_00119990)(void);
 /* The title's other XOnline / XNet entry points: traced, not answered. */
 #include "live_trace_wraps.h"
 

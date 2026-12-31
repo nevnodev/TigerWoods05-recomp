@@ -591,6 +591,7 @@ extern BOOL (*g_xbox_dir_overlay)(const xbox_host_char *host_dir, xbox_host_char
 /* Optional: called after each successful NtReadFile with the host path of
  * the file (UTF-8 where available), the byte offset read from and the byte
  * count returned. For tracing which assets a title loads. NULL by default. */
+extern void (*g_xbox_file_hook)(const char *host_path, int removed);
 extern void (*g_xbox_read_hook)(const char *host_path, unsigned long long offset,
                                 unsigned long length);
 
