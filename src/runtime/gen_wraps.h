@@ -245,6 +245,25 @@ void (sub_00111E90)(void);
 #define TW05_WRAP_00175890_void sub_00175890_gen(void)
 #define TW05_WRAP_00175890_ (sub_00175890)()
 void (sub_00175890)(void);
+/* UI Studio's text element draw, its font's draw string, its picture
+ * element draw and its text element handler (recomp_0022.c, recomp_0031.c):
+ * watched by src/runtime/access_menus.cpp, which speaks the menus. */
+#define sub_00114900(x) TW05_WRAP_00114900_##x
+#define TW05_WRAP_00114900_void sub_00114900_gen(void)
+#define TW05_WRAP_00114900_ (sub_00114900)()
+void (sub_00114900)(void);
+#define sub_0017E850(x) TW05_WRAP_0017E850_##x
+#define TW05_WRAP_0017E850_void sub_0017E850_gen(void)
+#define TW05_WRAP_0017E850_ (sub_0017E850)()
+void (sub_0017E850)(void);
+#define sub_00113430(x) TW05_WRAP_00113430_##x
+#define TW05_WRAP_00113430_void sub_00113430_gen(void)
+#define TW05_WRAP_00113430_ (sub_00113430)()
+void (sub_00113430)(void);
+#define sub_00115230(x) TW05_WRAP_00115230_##x
+#define TW05_WRAP_00115230_void sub_00115230_gen(void)
+#define TW05_WRAP_00115230_ (sub_00115230)()
+void (sub_00115230)(void);
 /* The title's other XOnline / XNet entry points: traced, not answered. */
 #include "live_trace_wraps.h"
 

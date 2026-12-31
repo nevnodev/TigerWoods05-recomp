@@ -98,6 +98,7 @@ set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/recomp_gen/recomp_0022.c
     ${CMAKE_CURRENT_SOURCE_DIR}/recomp_gen/recomp_0029.c
     ${CMAKE_CURRENT_SOURCE_DIR}/recomp_gen/recomp_0030.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/recomp_gen/recomp_0031.c
     ${CMAKE_CURRENT_SOURCE_DIR}/recomp_gen/recomp_0039.c
     ${CMAKE_CURRENT_SOURCE_DIR}/recomp_gen/recomp_0041.c
     ${CMAKE_CURRENT_SOURCE_DIR}/recomp_gen/recomp_0044.c
@@ -128,6 +129,11 @@ add_library(tw05_runtime OBJECT
     src/runtime/ui_upscale.cpp
     src/runtime/settings.cpp
     src/runtime/pc_menu.cpp
+    src/runtime/access_menus.cpp
+    src/runtime/access_speech.cpp
+    src/runtime/access_typing.cpp
+    src/runtime/access_golf.cpp
+    src/runtime/access_scan.cpp
     src/runtime/xonline_signin.cpp
     src/runtime/save_sign.cpp
     src/runtime/xonline_offline.cpp

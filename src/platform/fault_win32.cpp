@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 extern "C" {
@@ -119,6 +120,28 @@ void dump_guest_stack() {
     }
 }
 
+// TEMP (not for commit): host return addresses on the stack, as exe offsets for the linker map
+void dump_host_stack(const CONTEXT *c) {
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    std::fprintf(stderr, "  host rip exe+0x%llX thread %lu\n", static_cast<unsigned long long>(c->Rip - base), GetCurrentThreadId());
+    int shown = 0;
+    for (uintptr_t a = c->Rsp & ~7ull; a + 8 <= hi && shown < 16; a += 8) {
+        const uint64_t v = *reinterpret_cast<const uint64_t *>(a);
+        HMODULE m = nullptr;
+        if (v > 0x10000 && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                              reinterpret_cast<LPCWSTR>(v), &m) && m) {
+            char name[64] = "?";
+            GetModuleFileNameA(m, name, sizeof name);
+            const char *slash = std::strrchr(name, '\\');
+            std::fprintf(stderr, "  host [rsp+%llu] %s+0x%llX\n", static_cast<unsigned long long>(a - c->Rsp),
+                         slash ? slash + 1 : name, static_cast<unsigned long long>(v - reinterpret_cast<uintptr_t>(m)));
+            ++shown;
+        }
+    }
+}
+
 // Last chance for exceptions nothing handled: stack overflow, illegal
 // instruction, divide by zero, fail-fast -- anything that would otherwise end
 // the process without a word.
@@ -132,6 +155,7 @@ LONG WINAPI unhandled_filter(PEXCEPTION_POINTERS ep) {
                                                  reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))),
                  g_eax, g_ecx, g_edx, g_ebx, g_esp, g_esi, g_edi);
     dump_guest_stack();
+    dump_host_stack(ep->ContextRecord);
     end_after_crash(ep->ExceptionRecord->ExceptionCode);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -164,6 +188,7 @@ LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep) {
                  static_cast<unsigned long long>(fault),
                  static_cast<uint32_t>(fault - static_cast<uintptr_t>(g_xbox_mem_offset)), g_eax,
                  g_ecx, g_edx, g_ebx, g_esp, g_esi, g_edi);
+    dump_host_stack(ep->ContextRecord);
 
     if (g_xbox_mem_offset && g_esp) {
         const auto *sp = reinterpret_cast<const uint32_t *>(

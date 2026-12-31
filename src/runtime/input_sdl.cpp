@@ -22,12 +22,15 @@
 // The on-screen touch pad (touch_pad.cpp) is port 0's pad while it is shown
 // (RECOMP_TOUCH_CONTROLS=1: merged with a physical pad there).
 
+#include "access_typing.h"
+#include "access_golf.h"
 #include <SDL3/SDL.h>
 
 #include "settings.h"
 #include "tex_replace.h"
 
 extern "C" int tw_gfx_in_world(void);   // gfx_nv2a.cpp
+extern "C" int xbox_FramebufferKeyDown(int vk);   // keyboard.c
 #include "touch_pad.h"
 
 #include <algorithm>
@@ -411,14 +414,59 @@ extern "C" uint32_t xbox_InputGetState(uint32_t port, XboxInputState *state) {
                 have_pad = true;
             }
         }
+        // typing on the game's keyboard with the PC keyboard (access_typing.cpp): its presses, and the keys' own
+        // bindings held off while the keyboard is up
+        static uint32_t typing_packet = 0;
+        static uint16_t typing_last = 0;
+        XboxGamepad t{};
+        if (access_typing::Drive(t.wButtons, t.bAnalogButtons)) {
+            const uint16_t sig = static_cast<uint16_t>(t.wButtons | (t.bAnalogButtons[kA] ? 0x100 : 0) | (t.bAnalogButtons[kB] ? 0x200 : 0));
+            if (sig != typing_last) typing_last = sig, ++typing_packet;
+            if (have_pad) {
+                xbox_InputMap_PadMerge(&state->Gamepad, &t);
+                state->dwPacketNumber += typing_packet;
+            } else {
+                state->Gamepad = t;
+                state->dwPacketNumber = typing_packet;
+            }
+            return kErrorSuccess;
+        }
         XboxInputState kb{};
         if (xbox_InputKeyboardPoll(&kb)) {
             if (have_pad)
                 xbox_InputMap_PadMerge(&state->Gamepad, &kb.Gamepad);
             else
                 *state = kb;
+            have_pad = true;
+        }
+        // Escape: Start (pause) on a course, B (back) in the menus. Take it off any binding of its own
+        // (RECOMP_KEY_B=...,Escape) for this to be the only thing it does.
+        // golf from the PC keys and mouse, and the mouse in the menus (access_golf.cpp)
+        {
+            static uint32_t golf_packet = 0;
+            XboxGamepad g = have_pad ? state->Gamepad : XboxGamepad{};
+            bool changed = false;
+            access_golf::Drive(g.wButtons, g.bAnalogButtons, g.sThumbLX, g.sThumbLY, changed);
+            static XboxGamepad last{};
+            if (changed || std::memcmp(&last, &g, sizeof g) != 0) {
+                if (std::memcmp(&last, &g, sizeof g) != 0) ++golf_packet;
+                last = g;
+            }
+            if (changed) {
+                if (!have_pad) *state = XboxInputState{};
+                state->Gamepad = g;
+                state->dwPacketNumber += golf_packet << 8;
+                have_pad = true;
+            }
+        }
+        if (xbox_FramebufferKeyDown(0x1B)) {
+            if (!have_pad) *state = XboxInputState{};
+            if (tw_gfx_in_world()) state->Gamepad.wButtons |= kStart;
+            else state->Gamepad.bAnalogButtons[kB] = 255;
+            state->dwPacketNumber += 0x10000;   // changed from a poll without it
             return kErrorSuccess;
         }
+        if (have_pad) return kErrorSuccess;
     }
     return have_pad ? kErrorSuccess : kErrorDeviceNotConnected;
 }

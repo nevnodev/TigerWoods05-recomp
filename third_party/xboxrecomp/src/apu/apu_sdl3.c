@@ -179,6 +179,11 @@ int xa2_is_active(void)
 int xa2_submit_samples(const int16_t *samples, int num_samples)
 {
     if (!g_initialized || !g_stream || num_samples <= 0) return 0;
+    {   /* TEMP (not for commit): RECOMP_AUDIO_DUMP=file appends the raw 48k stereo PCM */
+        static FILE *dump; static int tried;
+        if (!tried) { const char *d = getenv("RECOMP_AUDIO_DUMP"); tried = 1; if (d && *d) dump = fopen(d, "wb"); }
+        if (dump) { fwrite(samples, SDLA_FRAME_BYTES, (size_t)num_samples, dump); fflush(dump); }
+    }
     if (!SDL_PutAudioStreamData(g_stream, samples, num_samples * SDLA_FRAME_BYTES)) {
         fprintf(stderr, "[SDL3] SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
         return 0;

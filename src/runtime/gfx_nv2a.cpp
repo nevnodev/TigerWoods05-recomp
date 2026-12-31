@@ -24,8 +24,11 @@
 
 #include <array>
 #include "touch_pad.h"
+#include "access_typing.h"
+#include "access_golf.h"
 
 #include <algorithm>
+#include <numeric>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -35,7 +38,10 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <climits>
 #include <unordered_map>
+#include <unordered_set>
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -151,6 +157,229 @@ void(TW05_GLAPI *gl_program_parameteri)(GLuint, GLenum, GLint) = nullptr;
 void(TW05_GLAPI *gl_clear_depthf)(GLfloat) = nullptr;
 void(TW05_GLAPI *gl_clear_depth)(double) = nullptr;
 
+// Redundant state calls skipped: each draw sets the whole fixed state again (apply_state and its
+// helpers), and the driver revalidates on every call even when nothing changed. Each thread here
+// keeps one GL context current for good (the executor's, the window thread's), so a thread_local
+// shadow is a per-context one. The wrappers replace the entry points in gl after loading; anything
+// not shadowed passes straight through. TW05_GFX_STATE_CACHE=0 leaves the driver's entry points.
+namespace gl_cache {
+struct Real {
+    void(TW05_GLAPI *Enable)(GLenum);
+    void(TW05_GLAPI *Disable)(GLenum);
+    void(TW05_GLAPI *BlendFunc)(GLenum, GLenum);
+    void(TW05_GLAPI *BlendEquation)(GLenum);
+    void(TW05_GLAPI *BlendColor)(GLfloat, GLfloat, GLfloat, GLfloat);
+    void(TW05_GLAPI *DepthFunc)(GLenum);
+    void(TW05_GLAPI *StencilFunc)(GLenum, GLint, GLuint);
+    void(TW05_GLAPI *StencilOp)(GLenum, GLenum, GLenum);
+    void(TW05_GLAPI *CullFace)(GLenum);
+    void(TW05_GLAPI *FrontFace)(GLenum);
+    void(TW05_GLAPI *ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
+    void(TW05_GLAPI *DepthMask)(GLboolean);
+    void(TW05_GLAPI *StencilMask)(GLuint);
+    void(TW05_GLAPI *Scissor)(GLint, GLint, GLsizei, GLsizei);
+    void(TW05_GLAPI *UseProgram)(GLuint);
+    void(TW05_GLAPI *BindVertexArray)(GLuint);
+    void(TW05_GLAPI *DeleteProgram)(GLuint);
+    void(TW05_GLAPI *ActiveTexture)(GLenum);
+    void(TW05_GLAPI *BindTexture)(GLenum, GLuint);
+    void(TW05_GLAPI *TexParameteri)(GLenum, GLenum, GLint);
+    void(TW05_GLAPI *DeleteTextures)(GLsizei, const GLuint *);
+} real;
+
+struct Shadow {
+    // -1: not known yet (the first call always goes to the driver)
+    int caps[7] = {-1, -1, -1, -1, -1, -1, -1};   // blend, depth, stencil, cull, scissor, depth clamp, clip 0
+    int64_t blend_func = -1, blend_eq = -1, depth_func = -1, cull = -1, front = -1;
+    int64_t color_mask = -1, depth_mask = -1, stencil_mask = -1, program = -1, vao = -1;
+    bool blend_color_ok = false, stencil_func_ok = false, stencil_op_ok = false, scissor_ok = false;
+    GLfloat blend_color[4] = {};
+    GLenum sf_func = 0; GLint sf_ref = 0; GLuint sf_mask = 0;
+    GLenum so[3] = {};
+    GLint sc[4] = {};
+};
+thread_local Shadow sh;
+bool on = false;
+
+// Textures: the active unit, each unit's 2D binding, and the parameters this thread last set on
+// each texture. bind_texture sets six parameters on every bind, and AMD's GL driver took about a
+// seventh of the graphics thread's time in them; nearly all repeat what the texture already has.
+// Per thread, as the bindings are per context; the window thread's present uses its own textures.
+struct TexShadow {
+    int64_t active = -1;
+    int64_t bound[32];
+    TexShadow() { for (auto &b : bound) b = -1; }
+};
+thread_local TexShadow tsh;
+struct TexParams { int v[6] = {INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN}; };
+thread_local std::unordered_map<GLuint, TexParams> tparams;
+int param_slot(GLenum p) {
+    switch (p) {
+    case GL_TEXTURE_MIN_FILTER: return 0;
+    case GL_TEXTURE_MAG_FILTER: return 1;
+    case GL_TEXTURE_WRAP_S: return 2;
+    case GL_TEXTURE_WRAP_T: return 3;
+    case GL_TEXTURE_MAX_LEVEL: return 4;
+    case 0x84FE: return 5;   // TEXTURE_MAX_ANISOTROPY
+    default: return -1;
+    }
+}
+
+int cap_slot(GLenum c) {
+    switch (c) {
+    case GL_BLEND: return 0;
+    case GL_DEPTH_TEST: return 1;
+    case GL_STENCIL_TEST: return 2;
+    case GL_CULL_FACE: return 3;
+    case GL_SCISSOR_TEST: return 4;
+    case 0x864F: return 5;   // GL_DEPTH_CLAMP
+    case 0x3000: return 6;   // GL_CLIP_DISTANCE0
+
+    default: return -1;
+    }
+}
+void TW05_GLAPI Enable(GLenum c) {
+    const int i = cap_slot(c);
+    if (i >= 0) { if (sh.caps[i] == 1) return; sh.caps[i] = 1; }
+    real.Enable(c);
+}
+void TW05_GLAPI Disable(GLenum c) {
+    const int i = cap_slot(c);
+    if (i >= 0) { if (sh.caps[i] == 0) return; sh.caps[i] = 0; }
+    real.Disable(c);
+}
+void TW05_GLAPI BlendFunc(GLenum a, GLenum b) {
+    const int64_t k = (static_cast<int64_t>(a) << 32) | b;
+    if (sh.blend_func == k) return;
+    sh.blend_func = k;
+    real.BlendFunc(a, b);
+}
+void TW05_GLAPI BlendEquation(GLenum e) {
+    if (sh.blend_eq == e) return;
+    sh.blend_eq = e;
+    real.BlendEquation(e);
+}
+void TW05_GLAPI BlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
+    if (sh.blend_color_ok && sh.blend_color[0] == r && sh.blend_color[1] == g && sh.blend_color[2] == b &&
+        sh.blend_color[3] == a) return;
+    sh.blend_color_ok = true;
+    sh.blend_color[0] = r; sh.blend_color[1] = g; sh.blend_color[2] = b; sh.blend_color[3] = a;
+    real.BlendColor(r, g, b, a);
+}
+void TW05_GLAPI DepthFunc(GLenum f) {
+    if (sh.depth_func == f) return;
+    sh.depth_func = f;
+    real.DepthFunc(f);
+}
+void TW05_GLAPI StencilFunc(GLenum f, GLint r, GLuint m) {
+    if (sh.stencil_func_ok && sh.sf_func == f && sh.sf_ref == r && sh.sf_mask == m) return;
+    sh.stencil_func_ok = true; sh.sf_func = f; sh.sf_ref = r; sh.sf_mask = m;
+    real.StencilFunc(f, r, m);
+}
+void TW05_GLAPI StencilOp(GLenum a, GLenum b, GLenum c) {
+    if (sh.stencil_op_ok && sh.so[0] == a && sh.so[1] == b && sh.so[2] == c) return;
+    sh.stencil_op_ok = true; sh.so[0] = a; sh.so[1] = b; sh.so[2] = c;
+    real.StencilOp(a, b, c);
+}
+void TW05_GLAPI CullFace(GLenum f) {
+    if (sh.cull == f) return;
+    sh.cull = f;
+    real.CullFace(f);
+}
+void TW05_GLAPI FrontFace(GLenum f) {
+    if (sh.front == f) return;
+    sh.front = f;
+    real.FrontFace(f);
+}
+void TW05_GLAPI ColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    const int64_t k = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
+    if (sh.color_mask == k) return;
+    sh.color_mask = k;
+    real.ColorMask(r, g, b, a);
+}
+void TW05_GLAPI DepthMask(GLboolean m) {
+    if (sh.depth_mask == (m ? 1 : 0)) return;
+    sh.depth_mask = m ? 1 : 0;
+    real.DepthMask(m);
+}
+void TW05_GLAPI StencilMask(GLuint m) {
+    if (sh.stencil_mask == m) return;
+    sh.stencil_mask = m;
+    real.StencilMask(m);
+}
+void TW05_GLAPI Scissor(GLint x, GLint y, GLsizei w, GLsizei h) {
+    if (sh.scissor_ok && sh.sc[0] == x && sh.sc[1] == y && sh.sc[2] == w && sh.sc[3] == h) return;
+    sh.scissor_ok = true; sh.sc[0] = x; sh.sc[1] = y; sh.sc[2] = w; sh.sc[3] = h;
+    real.Scissor(x, y, w, h);
+}
+void TW05_GLAPI UseProgram(GLuint p) {
+    if (sh.program == p) return;
+    sh.program = p;
+    real.UseProgram(p);
+}
+void TW05_GLAPI BindVertexArray(GLuint v) {
+    if (sh.vao == v) return;
+    sh.vao = v;
+    real.BindVertexArray(v);
+}
+void TW05_GLAPI DeleteProgram(GLuint p) {
+    if (sh.program == p) sh.program = -1;   // a later program may reuse the name
+    real.DeleteProgram(p);
+}
+void TW05_GLAPI ActiveTexture(GLenum u) {
+    if (tsh.active == u) return;
+    tsh.active = u;
+    real.ActiveTexture(u);
+}
+int unit_index() {
+    const int64_t i = tsh.active - GL_TEXTURE0;
+    return i >= 0 && i < 32 ? static_cast<int>(i) : -1;
+}
+void TW05_GLAPI BindTexture(GLenum target, GLuint t) {
+    const int i = unit_index();
+    if (target == GL_TEXTURE_2D && i >= 0) {
+        if (tsh.bound[i] == t) return;
+        tsh.bound[i] = t;
+    } else if (i >= 0) {
+        tsh.bound[i] = -1;   // another target on this unit: the 2D binding is not tracked through it
+    }
+    real.BindTexture(target, t);
+}
+void TW05_GLAPI TexParameteri(GLenum target, GLenum p, GLint v) {
+    const int i = unit_index(), k = param_slot(p);
+    if (target == GL_TEXTURE_2D && i >= 0 && k >= 0 && tsh.bound[i] > 0) {
+        int &cur = tparams[static_cast<GLuint>(tsh.bound[i])].v[k];
+        if (cur == v) return;
+        cur = v;
+    }
+    real.TexParameteri(target, p, v);
+}
+void TW05_GLAPI DeleteTextures(GLsizei n, const GLuint *t) {
+    for (GLsizei j = 0; j < n; ++j) {   // a later texture may reuse the name
+        tparams.erase(t[j]);
+        for (auto &b : tsh.bound) if (b == static_cast<int64_t>(t[j])) b = 0;
+    }
+    real.DeleteTextures(n, t);
+}
+
+void install() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    const char *v = std::getenv("TW05_GFX_STATE_CACHE");
+    if (v && v[0] == '0') return;
+    on = true;
+#define W(name) real.name = gl.gl##name; gl.gl##name = name;
+    W(Enable) W(Disable) W(BlendFunc) W(BlendEquation) W(BlendColor) W(DepthFunc) W(StencilFunc)
+    W(StencilOp) W(CullFace) W(FrontFace) W(ColorMask) W(DepthMask) W(StencilMask) W(Scissor)
+    W(UseProgram) W(BindVertexArray) W(DeleteProgram)
+    if (!(std::getenv("TW05_GFX_TEX_CACHE") && std::getenv("TW05_GFX_TEX_CACHE")[0] == '0')) {
+        W(ActiveTexture) W(BindTexture) W(TexParameteri) W(DeleteTextures)
+    }
+#undef W
+}
+}  // namespace gl_cache
+
 bool load_gl() {
     bool ok = true;
     gl_clear_depthf = reinterpret_cast<void(TW05_GLAPI *)(GLfloat)>(SDL_GL_GetProcAddress("glClearDepthf"));
@@ -171,6 +400,7 @@ bool load_gl() {
     if (!gl.name) { std::fprintf(stderr, "[GFX] missing GL entry %s\n", #name); ok = false; }
 #include "gfx_nv2a_glfuncs.inl"
 #undef GLFN
+    if (ok) gl_cache::install();
     return ok;
 }
 
@@ -179,6 +409,13 @@ bool load_gl() {
 // ---------------------------------------------------------------------------
 // OpenGL ES 3.0 context and "300 es" shaders: always on Android; elsewhere
 // TW05_GFX_GLES=1 runs the same ES path on a desktop driver.
+// TW05_GFX_PRESENT_FINISH=1: hand frames between the render and window threads with glFinish, not
+// sync objects (a test for ANGLE, whose D3D11 back end crashed with the fences shared across threads)
+bool present_finish() {
+    static const bool on = [] { const char *v = std::getenv("TW05_GFX_PRESENT_FINISH"); return v && *v == '1'; }();
+    return on;
+}
+
 bool gles_mode() {
 #if defined(__ANDROID__)
     return true;
@@ -613,6 +850,7 @@ struct State {
     StateUbo ubo{}, ubo_sent{};
     bool ubo_valid = false;
     uint32_t const_rev = 0;
+    const void *const_ptr = nullptr;   // whose constants (the title's, or the fixed-function block)
     bool const_valid = false;
     // Vertex programs run on the GPU (TW05_GFX_VSH=cpu: by the executor).
     bool vsh_gpu = true, clip_dist = false;
@@ -1893,11 +2131,14 @@ GLenum wrap_mode(uint32_t nv) {
 // 32-byte blocks (each lane's multiply chain no longer waits on the others),
 // then the tail word by word: the per-flip rehash of every bound texture was
 // a seventh of the GPU thread at the at-bat with one serial chain.
+uint64_t hash_bytes(const uint8_t *p, uint32_t bytes);
 uint64_t hash_guest(uint32_t va, uint32_t bytes) {
     // Stay inside the 64 MB contiguous window the textures live in.
     if (va >= 0x80000000u && va < 0x84000000u && va + static_cast<uint64_t>(bytes) > 0x84000000u)
         bytes = 0x84000000u - va;
-    const uint8_t *p = guest_ptr(va);
+    return hash_bytes(guest_ptr(va), bytes);
+}
+uint64_t hash_bytes(const uint8_t *p, uint32_t bytes) {
     constexpr uint64_t K = 0x100000001B3ull;
     uint64_t h0 = 0x9E3779B97F4A7C15ull ^ bytes, h1 = h0 ^ 0xC2B2AE3D27D4EB4Full,
              h2 = h0 ^ 0x165667B19E3779F9ull, h3 = h0 ^ 0x27D4EB2F165667C5ull;
@@ -1969,6 +2210,19 @@ bool rt_covers(const Nv2aTexture *tex, const Target &t) {
     if (tex->width <= t.width && tex->height <= t.height) return true;
     return tex->pitch && tex->pitch == t.pitch && t.bpp &&
            tex->width <= t.pitch / t.bpp;
+}
+
+// TW05_GFX_DEFER: the palettes as they were when the draws now being drawn were sent (the title
+// rewrites them as it goes: the menus' Back button came out blank). Filled by the GL thread from
+// the ring; the decoder reads them through nv2a_backend_set_palette_source.
+std::unordered_map<uint32_t, std::array<uint32_t, 256>> pal_snap;
+const uint32_t *palette_source(uint32_t va) {
+    const auto it = pal_snap.find(va);
+    return it != pal_snap.end() ? it->second.data() : nullptr;
+}
+uint64_t palette_hash(uint32_t va) {
+    if (const uint32_t *p = palette_source(va)) return hash_bytes(reinterpret_cast<const uint8_t *>(p), 1024);
+    return hash_guest(va, 1024);
 }
 
 bool bind_texture(const Nv2aTexture *tex) {
@@ -2106,7 +2360,7 @@ bool bind_texture(const Nv2aTexture *tex) {
     if (e.generation != s.tex_generation) {
         uint64_t h = hash_guest(tex->offset, bytes);
         if (tex->palette)   // palette fades change colours, not indices
-            h ^= hash_guest(tex->palette, 256u * 4u) * 0x9E3779B97F4A7C15ull;
+            h ^= palette_hash(tex->palette) * 0x9E3779B97F4A7C15ull;
         static const bool reuse = [] {
             const char *v = std::getenv("TW05_GFX_TEXCACHE");
             return !(v && v[0] == '0');
@@ -2879,9 +3133,27 @@ WsXform ws_scale_cpu(const Nv2aSurface *surf, const Nv2aBatch *b, bool rt_sample
     }
 }
 
+// Draw times are only read for the statistics (TW05_GFX_STATS, RECOMP_STALL_MS): two clock reads
+// per draw, at over a thousand draws a frame, were a few percent of the GPU thread.
+bool draw_timing() {
+    static const bool on = std::getenv("TW05_GFX_STATS") || std::getenv("RECOMP_STALL_MS");
+    return on;
+}
+
+// The program draws' near-plane clip (be_draw_program) stays on between them, not toggled around
+// each one: every other draw on this context turns it off first (cached, so free while it is off).
+void clip_off() {
+    if (s.clip_dist) {
+        gl.glDisable(GL_DEPTH_CLAMP);
+        gl.glDisable(GL_CLIP_DISTANCE0);
+    } else if (s.es_clip) {
+        gl.glDisable(GL_CLIP_DISTANCE0);
+    }
+}
+
 void draw_batch(const Nv2aSurface *surf, const Nv2aBatch *b) {
     if (!b->count) return;
-    const auto t_draw = std::chrono::steady_clock::now();
+    const auto t_draw = draw_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ++s.draw_seq;
     ++s.render_seq;
     ++s.st_draws;
@@ -3079,6 +3351,7 @@ void draw_batch(const Nv2aSurface *surf, const Nv2aBatch *b) {
     }
     const size_t voff = ring_put(s.vring, verts, b->count * sizeof(Nv2aVertex), sizeof(Nv2aVertex));
     const uint32_t vfirst = static_cast<uint32_t>(voff / sizeof(Nv2aVertex));
+    clip_off();
     if (b->indices) {
         // Rebased here: glDrawElementsBaseVertex is not in GLES 3.0.
         static std::vector<uint32_t> idx;
@@ -3091,7 +3364,7 @@ void draw_batch(const Nv2aSurface *surf, const Nv2aBatch *b) {
         gl.glDrawArrays(GL_TRIANGLES, static_cast<GLint>(vfirst), static_cast<GLsizei>(b->count));
     }
     t->dirty = true;
-    { const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_draw).count(); s.st_draw_ms += dms; s.fc.draw_ms += dms; }
+    if (draw_timing()) { const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_draw).count(); s.st_draw_ms += dms; s.fc.draw_ms += dms; }
 }
 
 // Reframing places a line of text by its whole extent, but the title draws it
@@ -3748,8 +4021,12 @@ void host_window_main() {
                 gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
                 draw_touch_overlay(touch_prog, vao, ww, wh);
             }
-            GLsync done = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            gl.glFlush();
+            GLsync done = nullptr;
+            if (present_finish()) gl.glFinish();
+            else {
+                done = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                gl.glFlush();
+            }
             static int drawn_n;
             if (!logged && ++drawn_n == 600) {
                 logged = true;
@@ -3781,6 +4058,21 @@ void host_window_main() {
                 t = s.win_title;
             }
             SDL_SetWindowTitle(s.window, t.c_str());
+        }
+        {   // the window's text input runs while the game's keyboard is up (access_typing.cpp)
+            static bool text_on = false;
+            const bool want = access_typing::Open();
+            if (want != text_on) {
+                text_on = want;
+                if (want) SDL_StartTextInput(s.window);
+                else SDL_StopTextInput(s.window);
+            }
+            static bool relative = false;  // the mouse swing (access_golf.cpp) keeps the pointer in the window
+            const bool rel = access_golf::WantsRelativeMouse();
+            if (rel != relative) {
+                relative = rel;
+                SDL_SetWindowRelativeMouseMode(s.window, rel);
+            }
         }
         while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
@@ -3814,11 +4106,25 @@ void host_window_main() {
             static constexpr int kVk[] = {0, 0x01, 0x04, 0x02, 0x05, 0x06};
             if (ev.button.which != SDL_TOUCH_MOUSEID && ev.button.button < std::size(kVk))
                 xbox_InputKeySet(kVk[ev.button.button], ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? 1 : 0);
+            if (ev.button.which != SDL_TOUCH_MOUSEID)
+                access_golf::OnMouseButton(ev.button.button, ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
             break;
         }
+        case SDL_EVENT_MOUSE_WHEEL:
+            if (ev.wheel.which != SDL_TOUCH_MOUSEID)
+                access_golf::OnWheel(ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -ev.wheel.y : ev.wheel.y);
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            if (ev.motion.which != SDL_TOUCH_MOUSEID) access_golf::OnMouseMotion(ev.motion.xrel, ev.motion.yrel);
+            break;
+        case SDL_EVENT_TEXT_INPUT:
+            access_typing::OnText(ev.text.text);
+            break;
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
             const bool down = ev.type == SDL_EVENT_KEY_DOWN;
+            if (access_typing::OnKey(static_cast<int>(ev.key.key), down && !ev.key.repeat)) break;
+            if (access_golf::OnKey(static_cast<int>(ev.key.key), down, ev.key.repeat, ev.key.mod) && down) break;
             if (down && !ev.key.repeat &&
                 (ev.key.key == SDLK_F11 || (ev.key.key == SDLK_RETURN && (ev.key.mod & SDL_KMOD_ALT)))) {
                 set_window_mode(live.window_now == kTwWindowed ? kTwBorderless : kTwWindowed);
@@ -3999,6 +4305,7 @@ void draw_touch_overlay(GLuint prog, GLuint vao, int ww, int wh) {
         gl.glUniform2f(l_half, sh[i].hw, sh[i].hh);
         gl.glUniform1f(l_rad, sh[i].radius);
         gl.glUniform4fv(l_col, 1, sh[i].rgba);
+        clip_off();
         gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
     gl.glDisable(GL_BLEND);
@@ -4194,6 +4501,7 @@ void host_present(Target &t) {
         const float src[4] = {crop.x0 / tw, crop.y0 / th, crop.x1 / tw, crop.y1 / th};
         gl.glUniform4fv(gl.glGetUniformLocation(prog, "u_src"), 1, src);
         gl.glUniform1f(gl.glGetUniformLocation(prog, "u_xs"), 1.0f);
+        clip_off();
         gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         // The video overlay (movies), in the flipped surface's pixels.
         s.ov_px.resize(static_cast<size_t>(t.width) * t.height);
@@ -4232,8 +4540,13 @@ void host_present(Target &t) {
         }
         gl.glBindTexture(GL_TEXTURE_2D, s.bound_tex);
     }
-    pb.ready = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    gl.glFlush();   // the window thread's context waits on this fence
+    if (present_finish()) {
+        gl.glFinish();
+        pb.ready = nullptr;
+    } else {
+        pb.ready = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.glFlush();   // the window thread's context waits on this fence
+    }
     {
         std::lock_guard<std::mutex> lk(s.win_mu);
         pb.aw = aw;
@@ -4330,7 +4643,60 @@ std::string vsh_src(const uint32_t *w, int which) {
 // Attribute input kinds, part of the shader key.
 enum : uint8_t { kAttrConst = 0, kAttrPlain = 1, kAttrColor = 2, kAttrCmp = 3 };
 
-std::string vsh_translate(const uint32_t (*ins)[4], uint32_t n, const uint8_t kind[16], bool clip_dist) {
+// The fixed-function transform and lighting of the executor's ffp_vertex and lit_color, as a
+// program body (pb->ffp): the same arithmetic in the same order, constants as ffp_constants lays
+// them out. Position, colour and texture coordinates go where a program's oPos, oD0 and oT0-3 do,
+// so the epilogue (anti-aliasing scale, near plane, clamp, fog of 0) is the one programs get.
+const char *const kFfpBody = R"(    {
+        vec4 clip = vec4(dot(c[0], v0), dot(c[1], v0), dot(c[2], v0), dot(c[3], v0));
+        float w = clip.w;
+        R12 = vec4(clip.xyz / w + c[4].xyz, w);
+        vec4 col = v3;
+        if (c[8].x != 0.0) {
+            vec3 e = vec3(dot(c[5].xyz, v0.xyz) + c[5].w, dot(c[6].xyz, v0.xyz) + c[6].w,
+                          dot(c[7].xyz, v0.xyz) + c[7].w);
+            vec3 n = vec3(dot(c[5].xyz, v2.xyz), dot(c[6].xyz, v2.xyz), dot(c[7].xyz, v2.xyz));
+            float len = sqrt(dot(n, n));
+            if (len > 1e-8) n /= len;
+            if (c[8].w != 0.0 && dot(n, e) > 0.0) n = -n;
+            bool hv = c[8].y != 0.0;
+            int colmat = int(c[8].z), mask = int(c[10].x);
+            bool amb_vc = hv && ((colmat >> 2) & 3) == 1, dif_vc = hv && ((colmat >> 4) & 3) == 1;
+            vec3 o = c[9].xyz;
+            for (int i = 0; i < 8; ++i) {
+                int kind = (mask >> (2 * i)) & 3;
+                if (kind == 0) continue;
+                int b = 11 + 6 * i;
+                vec3 l;
+                float att = 1.0;
+                if (kind == 1) {
+                    l = c[b + 2].xyz;
+                } else {
+                    l = c[b + 3].xyz - e;
+                    float d = sqrt(dot(l, l));
+                    if (d > c[b + 4].x && c[b + 4].x > 0.0) continue;
+                    if (d > 1e-8) l /= d;
+                    att = c[b + 4].y + c[b + 4].z * d + c[b + 4].w * d * d;
+                    att = att > 1e-8 ? 1.0 / att : 1.0;
+                }
+                float ndl = max(dot(n, l), 0.0);
+                vec3 amb = c[b].xyz, dif = c[b + 1].xyz;
+                if (amb_vc) amb *= v3.xyz;
+                if (dif_vc) dif *= v3.xyz;
+                o += att * (amb + dif * ndl);
+            }
+            col = clamp(vec4(o, dif_vc ? v3.w : c[9].w), 0.0, 1.0);
+        }
+        O3 = col;
+        O9 = vec4(v9.xy, 0.0, 1.0);
+        O10 = vec4(v10.xy, 0.0, 1.0);
+        O11 = vec4(v11.xy, 0.0, 1.0);
+        O12 = vec4(v12.xy, 0.0, 1.0);
+    }
+)";
+
+std::string vsh_translate(const uint32_t (*ins)[4], uint32_t n, const uint8_t kind[16], bool clip_dist,
+                          bool ffp = false) {
     std::string g;
     g.reserve(8192);
     g += "layout(std140) uniform Consts { vec4 c[192]; };\n";
@@ -4387,7 +4753,8 @@ void main() {
          "    vec4 O1 = R0, O2 = R0, O3 = vec4(0.0, 0.0, 0.0, 1.0), O4 = O3, O5 = R0, O6 = R0,"
          " O7 = R0, O8 = R0, O9 = O3, O10 = O3, O11 = O3, O12 = O3;\n"
          "    int A0 = 0;\n";
-    for (uint32_t i = 0; i < n; ++i) {
+    if (ffp) g += kFfpBody;
+    for (uint32_t i = 0; i < n && !ffp; ++i) {
         const uint32_t *w = ins[i];
         const uint32_t mac = vsh_field(w, 1, 21, 4), ilu = vsh_field(w, 1, 25, 3);
         const uint32_t mac_mask = vsh_field(w, 3, 24, 4), ilu_mask = vsh_field(w, 3, 16, 4);
@@ -4488,6 +4855,7 @@ uint64_t fnv64(const void *p, size_t n, uint64_t h = 1469598103934665603ull) {
 
 // The key of this batch's vertex program and attribute layout.
 uint64_t vsh_key(const Nv2aProgramBatch *pb, const uint8_t kind[16]) {
+    if (pb->ffp) return fnv64(kind, 16, 0xF1F0F1F0F1F00001ull) | 1u;   // the fixed-function body (bump with it)
     if (pb->program != s.vsh_last_ptr || pb->program_rev != s.vsh_last_rev ||
         pb->program_len != s.vsh_last_len) {
         s.vsh_last_hash = fnv64(pb->program, pb->program_len * 16u);
@@ -4501,7 +4869,7 @@ uint64_t vsh_key(const Nv2aProgramBatch *pb, const uint8_t kind[16]) {
 // Its vertex shader source (only built when the program is neither cached
 // in memory nor on disk).
 std::string vsh_source(const Nv2aProgramBatch *pb, const uint8_t kind[16]) {
-    std::string src = vsh_translate(pb->program, pb->program_len, kind, s.clip_dist);
+    std::string src = vsh_translate(pb->program, pb->program_len, kind, s.clip_dist, pb->ffp != 0);
     ++s.st_vsh_builds;
     ++s.fc.vsh_builds;
     if (std::getenv("TW05_GFX_VSH_DUMP"))
@@ -4512,7 +4880,25 @@ std::string vsh_source(const Nv2aProgramBatch *pb, const uint8_t kind[16]) {
 
 // Upload the batch's attribute arrays (each overlapping set of arrays once,
 // as it sits in memory) and point the program's inputs at them.
-void vsh_bind_attributes(const Nv2aProgramBatch *pb) {
+//
+// When every array shares one stride (interleaved vertices, the usual case), the upload is placed
+// at a multiple of that stride and the draw's indices are rebased by the returned first vertex
+// instead: each input's pointer is then the same from draw to draw, and an unchanged input is not
+// specified again (the driver revalidates the whole vertex layout at the next draw after any change,
+// which was most of its time at each program draw). 0: pointers carry the upload's offset, as before.
+// The vertex data of a program draw as it goes into the stream buffer: the arrays' spans copied
+// (or converted, see below) from guest memory, and where each input lies in them. No GL: with
+// TW05_GFX_DEFER the executor does this, and the GL thread only copies the result into the ring.
+struct AttrStaged {
+    const uint8_t *bytes = nullptr;
+    size_t n = 0;
+    uintptr_t off[16] = {};
+    uint32_t common = 0;
+    uint8_t conv_n[16] = {};
+};
+const AttrStaged *g_staged = nullptr;   // the GL thread's: set for the draw it runs, staged before
+
+void vsh_stage(const Nv2aProgramBatch *pb, std::vector<uint8_t> &out, AttrStaged &st, bool cache) {
     struct Span { uintptr_t lo, hi; int attr; };
     Span sp[16];
     int ns = 0;
@@ -4524,33 +4910,149 @@ void vsh_bind_attributes(const Nv2aProgramBatch *pb) {
     }
     std::sort(sp, sp + ns, [](const Span &x, const Span &y) { return x.lo < y.lo; });
     uintptr_t off[16] = {};
-    s.vstage.clear();
+    uint32_t common = 0;   // the arrays' shared stride, 0 if they differ
+    for (int i = 0; i < ns; ++i) {
+        const uint32_t st = pb->attr[sp[i].attr].stride;
+        if (i == 0) common = st;
+        else if (st != common) common = 0;
+    }
+    static const int amode = [] { const char *v = std::getenv("TW05_GFX_ATTR_MODE"); return v ? std::atoi(v) : 0; }();
+    if (!cache || amode == 2) common = 0;
+    out.clear();
+    // Only for inputs the GPU fetches as they are: a stride and offsets on 4 bytes, and no 3-part
+    // byte or short vector (AMD's GCN has none). Any other, the driver converts on the CPU from the
+    // buffer's start up to the highest vertex drawn, so a large first vertex made each such draw
+    // convert megabytes (the menus froze). Those draws keep their per-draw pointers.
+    for (int i = 0; i < ns && common; ++i) {
+        const Nv2aProgramAttr &a = pb->attr[sp[i].attr];
+        const bool small = a.type == 1 || a.type == 4 || a.type == 5;   // shorts, bytes
+        if ((reinterpret_cast<uintptr_t>(a.data) & 3) || (small && a.size == 3)) common = 0;
+    }
+    if (common % 4) common = 0;
+    // Draws with such an input (a quarter of the program draws at a tee: 18-byte vertices, 3-part
+    // shorts) are converted here instead, from guest memory, into one interleaved vertex of formats
+    // the GPU reads as they are: 3-part bytes and shorts get a fourth part (1, as the GPU fills a
+    // missing one), and each input is padded to 4 bytes. The driver did that conversion itself,
+    // reading back the write-combined stream buffer on the CPU, at every draw.
+    uint8_t conv_n[16] = {};   // converted inputs' part counts (0: not converted)
+    if (cache && !common && ns && amode != 3) {
+        uint32_t vsize = 0, aoff[16] = {}, ebytes[16] = {};
+        for (int k = 0; k < 16; ++k) {
+            const Nv2aProgramAttr &a = pb->attr[k];
+            if (!a.data) continue;
+            const bool small = a.type == 1 || a.type == 4 || a.type == 5;
+            const uint32_t n = small && a.size == 3 ? 4 : std::max<uint32_t>(a.size, 1);
+            const uint32_t eb = a.type == 0 || a.type == 6 ? 4 : a.type == 4 ? n : (a.type == 1 || a.type == 5) ? 2 * n : 4 * n;
+            conv_n[k] = static_cast<uint8_t>(a.type == 0 ? 4 : a.type == 6 ? 1 : n);
+            ebytes[k] = eb;
+            aoff[k] = vsize;
+            vsize += (eb + 3) & ~3u;
+        }
+        uint32_t nv = 0;
+        for (uint32_t i = 0; i < pb->index_count; ++i) nv = std::max(nv, pb->indices[i] + 1);
+        out.assign(static_cast<size_t>(nv) * vsize, 0);
+        for (int k = 0; k < 16; ++k) {
+            const Nv2aProgramAttr &a = pb->attr[k];
+            if (!a.data) continue;
+            const auto *src = static_cast<const uint8_t *>(a.data);
+            const uint32_t sb = ebytes[k] == 0 ? 0 :   // the guest's own element size
+                (a.type == 0 || a.type == 6) ? 4 : a.type == 4 ? a.size : (a.type == 1 || a.type == 5) ? 2 * a.size : 4 * a.size;
+            const bool pad4 = (a.type == 1 || a.type == 4 || a.type == 5) && a.size == 3;
+            uint8_t *dst = out.data() + aoff[k];
+            for (uint32_t v = 0; v < nv; ++v, dst += vsize) {
+                const size_t at = static_cast<size_t>(v) * a.stride;
+                if (at + sb > a.bytes && a.stride) break;   // past the array: stays zero
+                std::memcpy(dst, src + at, sb);
+                if (pad4) {
+                    if (a.type == 4) dst[3] = 255;
+                    else { const int16_t one = a.type == 1 ? 32767 : 1; std::memcpy(dst + 6, &one, 2); }
+                }
+            }
+            off[k] = aoff[k];
+        }
+        common = vsize;
+        ns = 0;   // staged
+    }
     for (int i = 0; i < ns;) {
         uintptr_t lo = sp[i].lo, hi = sp[i].hi;
         int j = i + 1;
         while (j < ns && sp[j].lo <= hi) hi = std::max(hi, sp[j++].hi);
-        const size_t base = (s.vstage.size() + 3) & ~size_t(3);
-        s.vstage.resize(base + (hi - lo));
-        std::memcpy(s.vstage.data() + base, reinterpret_cast<const void *>(lo), hi - lo);
+        const size_t base = (out.size() + 3) & ~size_t(3);
+        out.resize(base + (hi - lo));
+        std::memcpy(out.data() + base, reinterpret_cast<const void *>(lo), hi - lo);
         for (; i < j; ++i)
             off[sp[i].attr] = base + (reinterpret_cast<uintptr_t>(pb->attr[sp[i].attr].data) - lo);
     }
+    st.bytes = out.data();
+    st.n = out.size();
+    std::memcpy(st.off, off, sizeof off);
+    st.common = common;
+    std::memcpy(st.conv_n, conv_n, sizeof conv_n);
+}
+
+uint32_t vsh_bind_attributes(const Nv2aProgramBatch *pb) {
+    struct AttrShadow {
+        bool valid = false, enabled = false;
+        uint32_t type = 0, size = 0, stride = 0;
+        uintptr_t ptr = 0;
+        float value[4] = {};
+    };
+    static AttrShadow sh[16];   // pvao's inputs, and the generic values (render thread only)
+    static const bool attr_off = [] { const char *v = std::getenv("TW05_GFX_ATTR_CACHE"); return v && *v == '0'; }();
+    const bool cache = gl_cache::on && !attr_off;
+    // A draw with an input's array on leaves that input's generic value undefined: the fixed path's
+    // vao (inputs 0-7) drew since the last program draw, so those values are sent again.
+    static uint64_t last_seq = 0;
+    if (s.draw_seq != last_seq + 1)
+        for (int k = 0; k < 8; ++k) sh[k].value[0] = std::numeric_limits<float>::quiet_NaN();
+    last_seq = s.draw_seq;
+    static const int amode = [] { const char *v = std::getenv("TW05_GFX_ATTR_MODE"); return v ? std::atoi(v) : 0; }();
+    AttrStaged st_local;
+    if (!g_staged) vsh_stage(pb, s.vstage, st_local, cache);
+    const AttrStaged &st = g_staged ? *g_staged : st_local;
+    const uint32_t common = st.common;
     size_t vbase = 0;
-    if (!s.vstage.empty())
-        vbase = ring_put(s.vring, s.vstage.data(), s.vstage.size(), 4);
-    else
+    uint32_t first = 0;
+    if (st.n) {
+        if (common) {
+            const size_t align = std::lcm<size_t>(common, 4);
+            vbase = ring_put(s.vring, st.bytes, st.n, align);
+            first = static_cast<uint32_t>(vbase / common);
+            vbase = 0;
+        } else {
+            vbase = ring_put(s.vring, st.bytes, st.n, 4);
+        }
+    } else {
         gl.glBindBuffer(GL_ARRAY_BUFFER, s.vring.buf);
+    }
     for (GLuint k = 0; k < 16; ++k) {
         const Nv2aProgramAttr &a = pb->attr[k];
+        AttrShadow &h = sh[k];
         if (!a.data) {
-            gl.glDisableVertexAttribArray(k);
-            gl.glVertexAttrib4fv(k, a.value);
+            if (!cache || !h.valid || h.enabled) gl.glDisableVertexAttribArray(k);
+            if (!cache || !h.valid || h.enabled || std::memcmp(h.value, a.value, sizeof h.value) != 0)
+                gl.glVertexAttrib4fv(k, a.value);
+            h.valid = true;
+            h.enabled = false;
+            std::memcpy(h.value, a.value, sizeof h.value);
             continue;
         }
-        gl.glEnableVertexAttribArray(k);
-        const auto *ptr = reinterpret_cast<const void *>(vbase + off[k]);
-        const auto stride = static_cast<GLsizei>(a.stride);
-        const auto n = static_cast<GLint>(a.size);
+        const uintptr_t p = vbase + st.off[k];
+        const uint32_t a_stride = st.conv_n[k] ? common : a.stride;
+        const uint32_t a_size = st.conv_n[k] ? st.conv_n[k] : a.size;
+        if (cache && amode != 1 && h.valid && h.enabled && h.type == a.type && h.size == a_size && h.stride == a_stride &&
+            h.ptr == p)
+            continue;
+        if (!cache || !h.valid || !h.enabled) gl.glEnableVertexAttribArray(k);
+        h.valid = true;
+        h.enabled = true;
+        h.type = a.type;
+        h.size = a_size;
+        h.stride = a_stride;
+        h.ptr = p;
+        const auto *ptr = reinterpret_cast<const void *>(p);
+        const auto stride = static_cast<GLsizei>(a_stride);
+        const auto n = static_cast<GLint>(a_size);
         switch (a.type) {
         case 0: gl.glVertexAttribPointer(k, 4, GL_UNSIGNED_BYTE, 1, stride, ptr); break;  // D3DCOLOR
         case 1: gl.glVertexAttribPointer(k, n, GL_SHORT, 1, stride, ptr); break;
@@ -4560,6 +5062,7 @@ void vsh_bind_attributes(const Nv2aProgramBatch *pb) {
         default: gl.glVertexAttribPointer(k, n, GL_FLOAT, 0, stride, ptr); break;
         }
     }
+    return first;
 }
 
 int be_draw_program(const Nv2aSurface *surf, const Nv2aBatch *b) {
@@ -4575,7 +5078,7 @@ int be_draw_program(const Nv2aSurface *surf, const Nv2aBatch *b) {
     }
     const uint64_t vkey = vsh_key(pb, kind);
     if (s.vsh_failed.count(vkey)) return 0;
-    const auto t_draw = std::chrono::steady_clock::now();
+    const auto t_draw = draw_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     Target *t = bind_target(surf, b->state->zeta_va);
     if (!t) return 0;
     // ws_follow_2d: right after a 2D element pinned to an edge, a program
@@ -4584,7 +5087,10 @@ int be_draw_program(const Nv2aSurface *surf, const Nv2aBatch *b) {
     // Successive program draws carry the pin on.
     const uint64_t seq = ++s.draw_seq;
     ++s.render_seq;
-    const bool follow = s.ws_pin_seq != ~0ull && seq == s.ws_pin_seq + 1;
+    // A fixed-function batch is placed as the CPU path placed it (draw_batch, ws_scale_cpu): a
+    // perspective draw narrows about the centre, with its window clip narrowed alike, and is never
+    // a pinned element's 3D piece.
+    const bool follow = !pb->ffp && s.ws_pin_seq != ~0ull && seq == s.ws_pin_seq + 1;
     if (follow) s.ws_pin_seq = seq;
     ++s.st_draws;
     ++s.fc.draws;
@@ -4596,6 +5102,11 @@ int be_draw_program(const Nv2aSurface *surf, const Nv2aBatch *b) {
     s.ubo.surf[1] = static_cast<float>(t->height);
     s.ubo.ff[3] = ws_scale_for(surf);
     ++s.ws_3d;
+    if (pb->ffp) {
+        s.ws_open = -1;   // as ws_scale_cpu
+        const float k = s.ubo.ff[3], tw = static_cast<float>(t->width);
+        if (k != 1.0f) apply_draw_clip(b->state, surf, k, tw * 0.5f * (1.0f - k));
+    }
     note_draw_clip(*t, surf);
     // Stages 1-3 first: bind_texture works on unit 0 and the stage 0 texture
     // size, so each is bound there, moved to its own unit, and stage 0 last.
@@ -4663,15 +5174,25 @@ int be_draw_program(const Nv2aSurface *surf, const Nv2aBatch *b) {
     flush_state();
     // Re-sent when the ring has wrapped since (see flush_state): the title
     // can keep one set of constants for minutes (the intro movie does).
-    if (!s.const_valid || s.const_rev != pb->constants_rev || s.const_lap != s.uring.laps) {
+    if (!s.const_valid || s.const_rev != pb->constants_rev || s.const_ptr != pb->constants ||
+        s.const_lap != s.uring.laps) {
         const size_t coff = ring_put(s.uring, pb->constants, kConstBytes, s.ubo_align);
         gl.glBindBufferRange(GL_UNIFORM_BUFFER, 1, s.uring.buf, static_cast<GLintptr>(coff), kConstBytes);
         s.const_lap = s.uring.laps;
         s.const_rev = pb->constants_rev;
+        s.const_ptr = pb->constants;
         s.const_valid = true;
     }
-    vsh_bind_attributes(pb);
-    const size_t ioff = ring_put(s.iring, pb->indices, pb->index_count * 4u, 4);   // binds into pvao
+    const uint32_t first = vsh_bind_attributes(pb);
+    size_t ioff;
+    if (first) {   // rebased here: glDrawElementsBaseVertex is not in GLES 3.0
+        static std::vector<uint32_t> idx;
+        idx.resize(pb->index_count);
+        for (uint32_t i = 0; i < pb->index_count; ++i) idx[i] = pb->indices[i] + first;
+        ioff = ring_put(s.iring, idx.data(), idx.size() * 4u, 4);   // binds into pvao
+    } else {
+        ioff = ring_put(s.iring, pb->indices, pb->index_count * 4u, 4);
+    }
     if (s.trace_active)
         std::fprintf(stderr, "[GFXTRACE] #%u surf %08X %ux%u tris %u | vsh %016llX | tex %s |%s\n", s.trace_n++,
                      surf->color_va, surf->width, surf->height, pb->index_count / 3,
@@ -4684,18 +5205,333 @@ int be_draw_program(const Nv2aSurface *surf, const Nv2aBatch *b) {
     }
     gl.glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(pb->index_count), GL_UNSIGNED_INT,
                       reinterpret_cast<const void *>(ioff));
-    if (s.clip_dist) {
-        gl.glDisable(GL_DEPTH_CLAMP);
-        gl.glDisable(GL_CLIP_DISTANCE0);
-    } else if (s.es_clip) {
-        gl.glDisable(GL_CLIP_DISTANCE0);
-    }
+    if (!gl_cache::on) clip_off();   // without the cache, as before: off after each draw
     t->dirty = true;
-    { const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_draw).count(); s.st_draw_ms += dms; s.fc.draw_ms += dms; }
+    if (draw_timing()) { const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_draw).count(); s.st_draw_ms += dms; s.fc.draw_ms += dms; }
     return 1;
 }
 
-const Nv2aBackend kBackend = {be_clear, be_draw, be_flip, be_draw_program, be_visibility};
+const Nv2aBackend kBackend = {be_clear, be_draw, be_flip, be_draw_program, be_visibility, nullptr};
+
+// GL on a thread of its own (TW05_GFX_DEFER=0: on the executor, as before). The executor (the pushbuffer thread) decodes the
+// title's commands as before and hands each finished call -- clear, draw, program draw, flip,
+// visibility test -- to the GL thread through a ring of copies, so decoding the next draw and the
+// driver's work on the last one run on two cores. What the title reads back to learn that the GPU
+// is done (the semaphore D3D's fences and ring-space checks wait on) is written by the GL thread,
+// in order, once it has drawn everything before it: vertices and textures in guest memory stay
+// as the title left them until then. Everything the GL side keeps (s, the line queue, the
+// widescreen state) is touched by the GL thread alone.
+namespace defer {
+bool on = false;
+constexpr size_t kRing = size_t(96) << 20;
+uint8_t *ring = nullptr;
+std::atomic<uint64_t> head{0}, tail{0};   // bytes written / consumed, ever
+std::mutex mu;
+std::condition_variable cv_work, cv_room;
+std::atomic<int> flips{0};               // flips queued, not yet drawn
+bool sync_present = true;                // present_sync must finish before the executor goes on
+std::unordered_set<uint64_t> prog_ok;    // program keys the GL thread has drawn (executor's own)
+
+enum : uint32_t { kWrap, kClear, kDraw, kDrawProg, kFlip, kVis, kSem, kCall, kPresent, kPal };
+struct Hdr { uint32_t op, size; };
+struct Call { std::function<void()> fn; std::atomic<bool> done{false}; };
+
+size_t pad(size_t n) { return (n + 15) & ~size_t(15); }
+
+// Room for `size` bytes (header included) in one piece; returns where they go.
+uint8_t *reserve(size_t size) {
+    for (;;) {
+        const uint64_t h = head.load(std::memory_order_relaxed);
+        const size_t pos = static_cast<size_t>(h % kRing);
+        const size_t need = pos + size > kRing ? (kRing - pos) + size : size;
+        if (kRing - static_cast<size_t>(h - tail.load(std::memory_order_acquire)) >= need) {
+            if (pos + size > kRing) {   // the rest of the ring is skipped
+                *reinterpret_cast<Hdr *>(ring + pos) = {kWrap, static_cast<uint32_t>(kRing - pos)};
+                head.store(h + (kRing - pos), std::memory_order_release);
+                continue;
+            }
+            return ring + pos;
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        cv_room.wait_for(lk, std::chrono::milliseconds(2));
+    }
+}
+void commit(uint8_t *at, uint32_t op, size_t size) {
+    *reinterpret_cast<Hdr *>(at) = {op, static_cast<uint32_t>(size)};
+    head.store(head.load(std::memory_order_relaxed) + size, std::memory_order_release);
+    cv_work.notify_one();
+}
+
+// A bump writer over a reserved block.
+struct Out {
+    uint8_t *p;
+    template <class T> T *put(const T *src, size_t n = 1) {
+        T *d = reinterpret_cast<T *>(p);
+        std::memcpy(d, src, sizeof(T) * n);
+        p += pad(sizeof(T) * n);
+        return d;
+    }
+};
+
+bool in_guest(const void *p) {
+    const uint8_t *m = reinterpret_cast<const uint8_t *>(g_xbox_mem_offset);
+    const uint8_t *q = static_cast<const uint8_t *>(p);
+    return q >= m && q < m + (size_t(128) << 20);
+}
+
+size_t batch_bytes(const Nv2aBatch *b) {
+    size_t n = pad(sizeof(Nv2aBatch)) + pad(sizeof(Nv2aRenderState));
+    if (b->combiner) n += pad(sizeof(Nv2aCombiner));
+    if (b->texture) n += pad(sizeof(Nv2aTexture));
+    for (int st = 1; st < 4; ++st) if (b->stage_tex[st]) n += pad(sizeof(Nv2aTexture));
+    if (b->vertices && b->count) n += pad(sizeof(Nv2aVertex) * b->count);
+    if (b->indices && b->index_count) n += pad(4u * b->index_count);
+    if (const Nv2aProgramBatch *pb = b->program) {
+        n += pad(sizeof(Nv2aProgramBatch));
+        if (pb->program && pb->program_len) n += pad(16u * pb->program_len);
+        if (pb->constants) n += pad(kConstBytes);
+        if (pb->indices && pb->index_count) n += pad(4u * pb->index_count);
+        for (const auto &a : pb->attr)
+            if (a.data && a.bytes && !in_guest(a.data)) n += pad(a.bytes);
+    }
+    return n;
+}
+Nv2aBatch *put_batch(Out &o, const Nv2aBatch *b) {
+    Nv2aBatch *c = o.put(b);
+    c->state = o.put(b->state);
+    if (b->combiner) c->combiner = o.put(b->combiner);
+    if (b->texture) c->texture = o.put(b->texture);
+    for (int st = 1; st < 4; ++st) if (b->stage_tex[st]) c->stage_tex[st] = o.put(b->stage_tex[st]);
+    if (b->vertices && b->count) c->vertices = o.put(b->vertices, b->count);
+    if (b->indices && b->index_count) c->indices = o.put(b->indices, b->index_count);
+    if (const Nv2aProgramBatch *pb = b->program) {
+        Nv2aProgramBatch *q = o.put(pb);
+        if (pb->program && pb->program_len) q->program = o.put(pb->program, pb->program_len);
+        if (pb->constants) q->constants = reinterpret_cast<const float(*)[4]>(o.put(reinterpret_cast<const uint8_t *>(pb->constants), static_cast<size_t>(kConstBytes)));
+        if (pb->indices && pb->index_count) q->indices = o.put(pb->indices, pb->index_count);
+        for (int k = 0; k < 16; ++k)
+            if (pb->attr[k].data && pb->attr[k].bytes && !in_guest(pb->attr[k].data))
+                q->attr[k].data = o.put(pb->attr[k].data, pb->attr[k].bytes);
+        c->program = q;
+    }
+    return c;
+}
+
+// The executor waits for the GL thread to run fn (and everything queued before it).
+void call(std::function<void()> fn) {
+    Call c;
+    c.fn = std::move(fn);
+    Call *cp = &c;
+    const size_t size = pad(sizeof(Hdr)) + pad(sizeof(Call *));
+    uint8_t *at = reserve(size);
+    std::memcpy(at + pad(sizeof(Hdr)), &cp, sizeof cp);
+    commit(at, kCall, size);
+    std::unique_lock<std::mutex> lk(mu);
+    cv_room.wait(lk, [&] { return c.done.load(std::memory_order_acquire); });
+}
+
+void worker() {
+    for (;;) {
+        uint64_t t = tail.load(std::memory_order_relaxed);
+        if (t == head.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_work.wait_for(lk, std::chrono::milliseconds(1),
+                             [&] { return head.load(std::memory_order_acquire) != t; });
+            continue;
+        }
+        uint8_t *at = ring + t % kRing;
+        const Hdr hd = *reinterpret_cast<Hdr *>(at);
+        uint8_t *p = at + pad(sizeof(Hdr));
+        switch (hd.op) {
+        case kWrap: break;
+        case kClear: {
+            const auto *surf = reinterpret_cast<const Nv2aSurface *>(p);
+            p += pad(sizeof(Nv2aSurface));
+            const auto *rs = reinterpret_cast<const Nv2aRenderState *>(p);
+            p += pad(sizeof(Nv2aRenderState));
+            const auto *v = reinterpret_cast<const uint32_t *>(p);
+            be_clear(surf, rs, v[0], v[1], v[2]);
+            break;
+        }
+        case kDraw:
+        case kDrawProg: {
+            const auto *surf = reinterpret_cast<const Nv2aSurface *>(p);
+            const auto *b = reinterpret_cast<const Nv2aBatch *>(p + pad(sizeof(Nv2aSurface)));
+            if (hd.op == kDraw) {
+                be_draw(surf, b);
+            } else {
+                // The staged vertex data follows the batch's copies (batch_bytes of the copy is
+                // the original's: the same pieces).
+                g_staged = reinterpret_cast<const AttrStaged *>(p + pad(sizeof(Nv2aSurface)) + batch_bytes(b));
+                be_draw_program(surf, b);
+                g_staged = nullptr;
+            }
+            break;
+        }
+        case kFlip:
+            be_flip();
+            flips.fetch_sub(1, std::memory_order_release);
+            break;
+        case kVis: {
+            const auto *v = reinterpret_cast<const uint32_t *>(p);
+            be_visibility(static_cast<int>(v[0]), v[1]);
+            break;
+        }
+        case kSem: {
+            const auto *v = reinterpret_cast<const uint32_t *>(p);
+            auto *mem = reinterpret_cast<uint8_t *>(g_xbox_mem_offset);
+            std::atomic_thread_fence(std::memory_order_release);
+            *reinterpret_cast<volatile uint32_t *>(mem + v[0]) = v[1];
+            break;
+        }
+        case kCall: {
+            Call *c;
+            std::memcpy(&c, p, sizeof c);
+            c->fn();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                c->done.store(true, std::memory_order_release);
+            }
+            break;
+        }
+        case kPresent: be_present_sync(); break;
+        case kPal: {
+            uint32_t va;
+            std::memcpy(&va, p, 4);
+            std::memcpy(pal_snap[va].data(), p + 16, 1024);
+            break;
+        }
+        }
+        tail.store(t + hd.size, std::memory_order_release);
+        if (hd.op == kCall || hd.op == kFlip) {   // a waiter on these holds mu while it checks
+            std::lock_guard<std::mutex> lk(mu);
+            cv_room.notify_all();
+        } else {
+            cv_room.notify_all();
+        }
+    }
+}
+
+void d_clear(const Nv2aSurface *surf, const Nv2aRenderState *rs, uint32_t flags, uint32_t argb, uint32_t zs) {
+    const size_t size = pad(sizeof(Hdr)) + pad(sizeof(Nv2aSurface)) + pad(sizeof(Nv2aRenderState)) + pad(12);
+    uint8_t *at = reserve(size);
+    Out o{at + pad(sizeof(Hdr))};
+    o.put(surf);
+    o.put(rs);
+    const uint32_t v[3] = {flags, argb, zs};
+    o.put(v, 3);
+    commit(at, kClear, size);
+}
+// A palette the batch's textures read, sent ahead of it when it differs from the copy last sent.
+void send_palette(const Nv2aTexture *t) {
+    if (!t || !t->palette || t->color != 0x0B) return;
+    static std::unordered_map<uint32_t, std::array<uint32_t, 256>> sent;
+    const uint8_t *src = guest_ptr(t->palette);
+    auto it = sent.find(t->palette);
+    if (it != sent.end() && std::memcmp(it->second.data(), src, 1024) == 0) return;
+    std::memcpy(sent[t->palette].data(), src, 1024);
+    const size_t size = pad(sizeof(Hdr)) + 16 + 1024;
+    uint8_t *at = reserve(size);
+    std::memcpy(at + pad(sizeof(Hdr)), &t->palette, 4);
+    std::memcpy(at + pad(sizeof(Hdr)) + 16, src, 1024);
+    commit(at, kPal, size);
+}
+
+void d_draw_op(uint32_t op, const Nv2aSurface *surf, const Nv2aBatch *b) {
+    send_palette(b->texture);
+    for (int st = 1; st < 4; ++st) send_palette(b->stage_tex[st]);
+    // A program draw's vertex data is gathered here, on the executor (vsh_stage), and goes in the
+    // ring after the batch: the GL thread copies it into the stream buffer as it is.
+    static std::vector<uint8_t> vbuf;
+    AttrStaged st;
+    const bool stage = op == kDrawProg;
+    if (stage) vsh_stage(b->program, vbuf, st, gl_cache::on);
+    const size_t size = pad(sizeof(Hdr)) + pad(sizeof(Nv2aSurface)) + batch_bytes(b) +
+                        (stage ? pad(sizeof(AttrStaged)) + pad(st.n) : 0);
+    uint8_t *at = reserve(size);
+    Out o{at + pad(sizeof(Hdr))};
+    o.put(surf);
+    put_batch(o, b);
+    if (stage) {
+        AttrStaged *q = o.put(&st);
+        q->bytes = st.n ? o.put(st.bytes, st.n) : nullptr;
+    }
+    commit(at, op, size);
+}
+void d_draw(const Nv2aSurface *surf, const Nv2aBatch *b) {
+    d_draw_op(kDraw, surf, b);
+}
+int d_draw_program(const Nv2aSurface *surf, const Nv2aBatch *b) {
+    const Nv2aProgramBatch *pb = b->program;
+    if (!pb) return 0;
+    uint8_t kind[16];
+    for (int k = 0; k < 16; ++k) {
+        const Nv2aProgramAttr &a = pb->attr[k];
+        kind[k] = !a.data ? kAttrConst : a.type == 0 ? kAttrColor : a.type == 6 ? kAttrCmp : kAttrPlain;
+    }
+    const uint64_t key = vsh_key(pb, kind);
+    if (!prog_ok.count(key)) {
+        // A program not drawn yet may be refused (it does not build): ask, and wait for the answer,
+        // so a refused batch can still take the CPU path.
+        int r = 0;
+        send_palette(b->texture);
+        for (int st = 1; st < 4; ++st) send_palette(b->stage_tex[st]);
+        call([&] { r = be_draw_program(surf, b); });
+        if (r) prog_ok.insert(key);
+        return r;
+    }
+    d_draw_op(kDrawProg, surf, b);
+    return 1;
+}
+void d_flip() {
+    const size_t size = pad(sizeof(Hdr));
+    flips.fetch_add(1, std::memory_order_relaxed);
+    commit(reserve(size), kFlip, size);
+    // The frame is drawn before the executor goes on: a title takes a finished flip to mean the GPU
+    // is done with that frame and rewrites what it drew from (Tiger Woods' HUD icons share texture
+    // memory: a frame ahead, the club icon showed the grass). TW05_GFX_DEFER_AHEAD=1 lets it run a
+    // frame ahead anyway.
+    static const int ahead = [] { const char *v = std::getenv("TW05_GFX_DEFER_AHEAD"); return v ? std::atoi(v) : 0; }();
+    std::unique_lock<std::mutex> lk(mu);
+    cv_room.wait(lk, [] { return flips.load(std::memory_order_acquire) <= ahead; });
+}
+void d_visibility(int op, uint32_t report) {
+    const size_t size = pad(sizeof(Hdr)) + pad(8);
+    uint8_t *at = reserve(size);
+    const uint32_t v[2] = {static_cast<uint32_t>(op), report};
+    std::memcpy(at + pad(sizeof(Hdr)), v, 8);
+    commit(at, kVis, size);
+}
+void d_semaphore(uint32_t va, uint32_t value) {
+    const size_t size = pad(sizeof(Hdr)) + pad(8);
+    uint8_t *at = reserve(size);
+    const uint32_t v[2] = {va, value};
+    std::memcpy(at + pad(sizeof(Hdr)), v, 8);
+    commit(at, kSem, size);
+}
+void d_present_sync() {
+    if (sync_present) { call([] { be_present_sync(); }); return; }
+    const size_t size = pad(sizeof(Hdr));
+    commit(reserve(size), kPresent, size);
+}
+
+const Nv2aBackend kTable = {d_clear, d_draw, d_flip, d_draw_program, d_visibility, d_semaphore};
+
+bool start() {
+    const char *v = std::getenv("TW05_GFX_DEFER");   // on unless 0
+    if (v && v[0] == '0') return false;
+    ring = static_cast<uint8_t *>(std::malloc(kRing));
+    if (!ring) return false;
+    // With the window ours, present_sync only hands the frame to the window thread: no guest
+    // memory the executor reads waits on it, so it is queued like the rest.
+    sync_present = !s.host_present;
+    on = true;
+    nv2a_backend_set_palette_source(palette_source);
+    std::thread(worker).detach();
+    std::fprintf(stderr, "[GFX] GL on its own thread (TW05_GFX_DEFER=0 turns it off)%s\n", sync_present ? ", present synchronous" : "");
+    return true;
+}
+}  // namespace defer
 
 }  // namespace
 
@@ -4802,5 +5638,8 @@ extern "C" void tw_gfx_init(void) {
         }
         std::fprintf(stderr, "[GFX] internal resolution x%.2f, frame %ux%u\n", scale, s.out_w, s.out_h);
     }
-    nv2a_backend_register_with_present_sync(&kBackend, be_present_sync);
+    if (defer::start())
+        nv2a_backend_register_with_present_sync(&defer::kTable, defer::d_present_sync);
+    else
+        nv2a_backend_register_with_present_sync(&kBackend, be_present_sync);
 }
