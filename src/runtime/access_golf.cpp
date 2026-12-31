@@ -19,7 +19,7 @@
 //   up / down          the target further / nearer (the d-pad), spoken once it stops ("target 2 feet long")
 //   left / right       the target across
 //   T                  where the target is, and the hole
-//   C                  the target to where the caddy reads the putt; then Space
+//   C                  where the caddy says to aim the putt, again (the arrows move the target there)
 // and in the menus the mouse wheel moves, the left button selects and the right goes back.
 #include "access_golf.h"
 
@@ -149,6 +149,8 @@ std::string ReadWords(const std::string& r) {  // "AIM: 1 IN RIGHT. 3 FT 1 IN LO
     static const std::regex in("(\\d+) in\\b"), ft("(\\d+) ft\\b");
     s = std::regex_replace(s, in, "$1 inches");
     s = std::regex_replace(s, ft, "$1 feet");
+    static const std::regex one_in("\\b1 inches"), one_ft("\\b1 feet");
+    s = std::regex_replace(std::regex_replace(s, one_in, "1 inch"), one_ft, "1 foot");
     return "caddy: " + s;
 }
 
@@ -383,41 +385,15 @@ std::string TargetWords(const Green& g) {
     return "target " + s;
 }
 
-bool ParseRead(const std::string& read, float& past, float& side) {  // "AIM: 1 FT 7 IN LEFT. 8 FT 4 IN LONG"
-    static const std::regex part("(?:(\\d+) FT)? ?(?:(\\d+) IN)? (LEFT|RIGHT|LONG|SHORT)");
-    past = side = 0;
-    bool any = false;
-    for (std::sregex_iterator it(read.begin(), read.end(), part), end; it != end; ++it) {
-        const auto& m = *it;
-        if (!m[1].matched && !m[2].matched) continue;
-        const float ft = (m[1].matched ? std::stof(m[1]) : 0.f) + (m[2].matched ? std::stof(m[2]) : 0.f) / 12;
-        const std::string w = m[3];
-        if (w == "LONG") past = ft;
-        else if (w == "SHORT") past = -ft;
-        else if (w == "RIGHT") side = ft;
-        else side = -ft;
-        any = true;
-    }
-    return any;
-}
-
-std::atomic<bool> g_caddy_go{false};  // C: set the target where the caddy says
-std::atomic<bool> g_drive_idle{true};
-std::atomic<bool> g_walk{false};      // C at work: Space waits for it
 Green g_green;                        // the last read, for the keys
 
 }  // namespace
 
-void PushPad(uint16_t b, float held = 0.06f);  // the controls' queue, below
-
-// Each frame on a green: says the target when it settles after a move, and walks it to the caddy's mark on C
+// Each frame on a green: says the target when it settles after a move
 void Putting(const Hud& h) {
     static Green last;
     static int still = 0, wait = 0, steps = 0;
-    static bool moved = false, walking = false;
     if (!Has(h.club, "PUTTER")) {
-        walking = false, g_walk = false;
-        g_caddy_go = false;
         last = {};
         return;
     }
@@ -458,40 +434,10 @@ void Putting(const Hud& h) {
     const bool same = last.ok && std::fabs(g.past - last.past) < 0.001f && std::fabs(g.side - last.side) < 0.001f;
     static Green told;
     static int quiet = 0;
-    if (!last.ok) told = g, quiet = 0, moved = false;
+    if (!last.ok) told = g, quiet = 0;
     quiet++;
     still = same ? still + 1 : 0;
     last = g;
-    static int read_wait = 0;  // C before the caddy has read the green: wait for the read, up to 10 s
-    if (g_caddy_go.exchange(false)) read_wait = 600;
-    if (read_wait > 0) {
-        float past, side;
-        if (ParseRead(h.read, past, side)) walking = true, g_walk = true, steps = 0, wait = 0, read_wait = 0;
-        else if (--read_wait == 0) g_walk = false, AccessSay("no caddy read");
-    }
-    if (walking) {
-        float past = 0, side = 0;
-        ParseRead(h.read, past, side);
-        side *= 1.12f;  // a putt at the mark itself finishes about 0.3 ft on the low side of a 1.3 ft break; the hole takes 0.2
-        if (--wait > 0 || !g_drive_idle) return;
-        const float dp = past - g.past, ds = side - g.side;
-        if (g_dump) std::fprintf(stderr, "[ACCESS] golf: caddy step %d: %.3f along, %.3f across to go\n", steps, dp, ds);
-        // the hole is four inches across: to half an inch, with shorter and shorter taps
-        const float near = steps > 90 ? 0.1f : 0.045f;
-        const auto tap = [](float d) { d = std::fabs(d); return d > 1.f ? 0.17f : d > 0.5f ? 0.12f : d > 0.12f ? 0.06f : 0.018f; };
-        if (++steps > 200) walking = false;
-        else if (std::fabs(dp) > near) PushPad(dp > 0 ? kDpadUp : kDpadDown, tap(dp)), wait = 6;
-        else if (std::fabs(ds) > near) PushPad(ds > 0 ? kDpadRight : kDpadLeft, tap(ds)), wait = 6;
-        else walking = false;
-        if (!walking) moved = true, still = 0, g_walk = false;
-        return;
-    }
-    if (moved) {
-        if (still < 10) return;
-        moved = false, told = g, quiet = 0;
-        AccessSay(TargetWords(g));
-        return;
-    }
     // moved by hand: the part that changed, once it rests, or every so often while it is on its way
     const auto inches = [](float ft) { return static_cast<int>(std::lround(ft * 12)); };
     const bool along = inches(g.past) != inches(told.past), across = inches(g.side) != inches(told.side);
@@ -632,11 +578,6 @@ void Say(const std::string& s) { AccessSay(s); }
 
 }  // namespace
 
-void PushPad(uint16_t b, float held) {
-    std::lock_guard lk(g_in);
-    g_pulses.push_back({b, -1, held});
-}
-
 void OnWheel(float dy) {
     if (!GolfOn() || dy == 0 || access_typing::Open()) return;
     std::lock_guard lk(g_in);
@@ -748,8 +689,7 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     }
     switch (key) {
     case SDLK_SPACE:
-        if (g_walk) Say("still aiming");  // the club would start back at a moment the player did not pick
-        else g_swing_go = true;
+        g_swing_go = true;
         break;
     case SDLK_A: case SDLK_D: case SDLK_B: {
         {
@@ -794,10 +734,10 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
         Say(HoleLine(g_hud));
         break;
     }
-    case SDLK_C: {  // the putting target to where the caddy reads it
+    case SDLK_C: {  // the caddy's read of the putt, again; the player moves the target there
         std::lock_guard hl(g_lock);
-        if (Has(g_hud.club, "PUTTER")) g_caddy_go = true, g_walk = true, Say(g_hud.read.empty() ? "waiting for the caddy" : "setting the target");
-        else Say("the caddy reads putts");
+        if (!Has(g_hud.club, "PUTTER")) Say("the caddy reads putts");
+        else Say(g_hud.read.empty() ? "no caddy tip yet" : ReadWords(g_hud.read));
         break;
     }
     case SDLK_T: {  // where the putting target is
@@ -877,7 +817,6 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
                 }
         }
     std::lock_guard lk(g_in);
-    g_drive_idle = phase == Phase::Idle && g_pulses.empty();
     if (!tw_gfx_in_world() && !keys_file) {  // nothing of a course's carries into the menus (a windowless test never sees one)
         g_swing_go = false;
         g_mouse_swing = false;
@@ -936,7 +875,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             break;
         }
         g_stance_go = 0;
-        if (g_swing_go && HudUp() && !g_walk) {
+        if (g_swing_go && HudUp()) {
             g_swing_go = false;
             power = g_power / 100.f;
             bool is_putter = false;
@@ -977,7 +916,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             if (g_dump) std::fprintf(stderr, "[ACCESS] golf: swing at %d%% back %.2f fwd %.2f depth %.2f side %.3f\n", g_power, back_s, fwd_s, depth, side);
             break;
         }
-        if (!g_walk || !HudUp()) g_swing_go = false;
+        g_swing_go = false;
         if (g_to_putter > 0) {
             std::string club;
             {
