@@ -20,8 +20,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* POSIX: called when the title has closed a file it could write (removed 0)
- * or has deleted one or renamed it away (removed 1). */
+/* Called when the title has closed a file it could write (removed 0) or has
+ * deleted one or renamed it away (removed 1). The path is UTF-8. */
 void (*g_xbox_file_hook)(const char *host_path, int removed);
 
 void (*g_xbox_read_hook)(const char *host_path, unsigned long long offset,
@@ -526,13 +526,40 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     return STATUS_UNSUCCESSFUL;
 }
 
+/* A handle's or a wide path's file as UTF-8 for g_xbox_file_hook, without
+ * the \\?\ prefix GetFinalPathNameByHandleW gives. */
+static int hook_path_w(const WCHAR *w, char *out, int n)
+{
+    if (!wcsncmp(w, L"\\\\?\\", 4)) w += 4;
+    return WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL) > 0;
+}
+
+static int hook_path(HANDLE h, char *out, int n)
+{
+    WCHAR w[MAX_PATH];
+    const DWORD len = GetFinalPathNameByHandleW(h, w, MAX_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    return len && len < MAX_PATH && hook_path_w(w, out, n);
+}
+
 NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
+        char written[MAX_PATH * 3] = "";
         overwrite_settle(Handle);
+        /* A regular file: the hook sorts out which ones matter (it reads
+         * only its own folder's, and only keeps what changed). */
+        if (g_xbox_file_hook && GetFileType(Handle) == FILE_TYPE_DISK && !hook_path(Handle, written, sizeof written))
+            written[0] = 0;
         xbox_dir_context_drop(Handle);
         CloseHandle(Handle);
+        if (written[0] && g_xbox_file_hook) {
+            /* Gone at its close: a delete on close (FileDispositionInfo). */
+            WCHAR w[MAX_PATH];
+            const int gone = MultiByteToWideChar(CP_UTF8, 0, written, -1, w, MAX_PATH) > 0 &&
+                             GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES;
+            g_xbox_file_hook(written, gone);
+        }
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_HANDLE;
@@ -546,7 +573,12 @@ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     /* Deletes are rare, and the ones that matter remove saves: always in the
      * log (XBOX_TRACE is compiled out of release builds). */
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %S", win_path);
-    if (DeleteFileW(win_path))    return STATUS_SUCCESS;
+    if (DeleteFileW(win_path)) {
+        char u[MAX_PATH * 3];
+        if (g_xbox_file_hook && hook_path_w(win_path, u, sizeof u))
+            g_xbox_file_hook(u, 1);
+        return STATUS_SUCCESS;
+    }
     if (RemoveDirectoryW(win_path)) return STATUS_SUCCESS;
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
@@ -1135,6 +1167,13 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
     }
     fprintf(stderr, "  [FILE] rename %S -> %S\n", src, dst);
     fflush(stderr);
+    if (g_xbox_file_hook) {
+        char a[MAX_PATH * 3], b[MAX_PATH * 3];
+        if (hook_path_w(src, a, sizeof a) && hook_path_w(dst, b, sizeof b)) {
+            g_xbox_file_hook(a, 1);
+            g_xbox_file_hook(b, 0);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
