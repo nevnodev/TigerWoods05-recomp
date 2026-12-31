@@ -522,7 +522,16 @@ int g_stance_go = 0;          // presses of E waiting
 int g_to_putter = 0;          // presses of club down left to reach the putter
 bool g_mouse_swing = false;   // left button held on a course
 float g_mouse_y = 0, g_mouse_x = 0;
+#if defined(__APPLE__)
+const float kMouseFull = 150;  // a trackpad's stroke is short
+#else
 const float kMouseFull = 300;  // pixels of mouse travel for full deflection
+#endif
+// The Mac's pull and push: back past half way, then forward again by two fifths, is a stroke, finished for the player
+// (a trackpad runs out of room, and the button may be let go early). Its line is taken from where it turned.
+float g_mouse_deep = 0, g_mouse_deep_x = 0, g_mouse_through_x = 0;
+Clock::time_point g_mouse_through{};  // when the stroke went forward
+bool g_mouse_struck = false;
 
 void Push(uint16_t b, int a = -1) { g_pulses.push_back({b, a}); }
 
@@ -545,8 +554,13 @@ void OnMouseButton(int button, bool down) {
     if (g_dump) std::fprintf(stderr, "[ACCESS] golf: mouse %d %s\n", button, down ? "down" : "up");
     if (!GolfOn() || access_typing::Open()) return;
     std::lock_guard lk(g_in);
-    if (HudUp()) {
+    if (HudUp() || (g_mouse_swing && !down)) {  // (the panel goes once the club is back: the release still ends it)
         if (button == SDL_BUTTON_LEFT) {
+#if defined(__APPLE__)
+            if (!down && g_mouse_swing && !g_mouse_struck)
+                Say(g_mouse_deep < kMouseFull / 2 ? "no swing, pull back further" : "no swing, push forward before letting go");
+            if (down) g_mouse_deep = g_mouse_deep_x = 0, g_mouse_struck = false;
+#endif
             g_mouse_swing = down;
             g_mouse_x = g_mouse_y = 0;
         }
@@ -563,9 +577,25 @@ void OnMouseMotion(float dx, float dy) {
     if (!g_mouse_swing) return;
     g_mouse_y = std::clamp(g_mouse_y + dy, -kMouseFull, kMouseFull);
     g_mouse_x = std::clamp(g_mouse_x + dx, -kMouseFull, kMouseFull);
+#if defined(__APPLE__)
+    if (g_mouse_struck) return;
+    if (g_mouse_y >= g_mouse_deep) g_mouse_deep = g_mouse_y, g_mouse_deep_x = g_mouse_x;
+    const float up = g_mouse_deep - g_mouse_y;
+    if (g_mouse_deep >= kMouseFull / 2 && up >= kMouseFull * 0.4f) {
+        const float side = (g_mouse_x - g_mouse_deep_x) / up;
+        g_mouse_through_x = std::fabs(side) < 0.3f ? 0.f : std::clamp(side, -0.7f, 0.7f);
+        g_mouse_through = Clock::now();
+        g_mouse_struck = true;
+    }
+#endif
 }
 
 bool WantsRelativeMouse() {
+#if defined(__APPLE__)
+    // On a course the pointer is the game's: a blind player can't see to put it on the window, and a click that misses
+    // lands on whatever is under it (the Apple menu). It is let go in the menus, and when another app comes forward.
+    if (GolfOn() && tw_gfx_in_world()) return true;
+#endif
     std::lock_guard lk(g_in);
     return g_mouse_swing;
 }
@@ -749,6 +779,18 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     }
     if (g_stance_reset.exchange(false)) g_stance = g_shape = 0, g_boost = false;
     // the mouse swing: the stick follows the mouse while the left button is held
+#if defined(__APPLE__)
+    if (g_mouse_struck && std::chrono::duration<float>(now - g_mouse_through).count() < 0.2f) {
+        ly = 32767;
+        lx = static_cast<int16_t>(32767.f * g_mouse_through_x);
+        changed = true;
+    } else if (g_mouse_swing && !g_mouse_struck && g_mouse_y > 0) {
+        const float side = g_mouse_x / std::max(g_mouse_y, 1.f);
+        ly = static_cast<int16_t>(-32767.f * g_mouse_y / kMouseFull);
+        lx = std::fabs(side) < 0.3f ? 0 : static_cast<int16_t>(32767.f * std::clamp(side, -0.7f, 0.7f) * g_mouse_y / kMouseFull);
+        changed = true;
+    }
+#else
     if (g_mouse_swing) {
         float y = -g_mouse_y / kMouseFull, x = g_mouse_x / kMouseFull;
         if (std::fabs(x) < 0.15f) x = 0;
@@ -756,6 +798,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         lx = static_cast<int16_t>(32767.f * std::clamp(x, -1.f, 1.f));
         changed = true;
     }
+#endif
     if (phase == Phase::Idle && !g_mouse_swing) {  // TEMP: a controller swing's stick, frame by frame, to swingtrace.txt
         static FILE* trace;
         static Clock::time_point trace_t0, trace_last;
