@@ -14,6 +14,7 @@
 //   left mouse held    TrueSwing: pull the mouse back for the backswing, push it forward to swing
 //   I, H               say the shot again, say the hole
 //   M                  the mulligan, on a shot's result
+// (W A S D, J K L and the keypad's arrows, the pad's sticks elsewhere, do nothing then: they would swing.)
 // and on a green, where a putt rolls to its target (a full stroke, whatever the power):
 //   up / down          the target further / nearer (the d-pad), spoken once it stops ("target 2 feet long")
 //   left / right       the target across
@@ -528,6 +529,11 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     if (!HudUp()) return false;
     const bool digit = key >= SDLK_0 && key <= SDLK_9;
     switch (key) {
+    // The keyboard pad's sticks (keyboard.c): with a shot in hand a stray W or S would be a stroke at the ball. They
+    // come back once it is hit (spin in the air), and in the menus.
+    case SDLK_W: case SDLK_A: case SDLK_S: case SDLK_D: case SDLK_J: case SDLK_K: case SDLK_L:
+    case SDLK_KP_2: case SDLK_KP_4: case SDLK_KP_6: case SDLK_KP_8:
+        return true;
     case SDLK_SPACE: case SDLK_COMMA: case SDLK_PERIOD: case SDLK_LEFTBRACKET: case SDLK_RIGHTBRACKET:
     case SDLK_SLASH: case SDLK_I: case SDLK_H: case SDLK_C: case SDLK_T:
         break;
