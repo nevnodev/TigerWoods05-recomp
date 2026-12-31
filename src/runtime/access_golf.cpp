@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <random>
 #include <regex>
@@ -201,16 +202,24 @@ bool IsHud(const std::string& t, float x, float y) {
     return false;
 }
 
+// The box that comes and goes before a shot, "LONGEST DRIVE" and each golfer's: Contest finds it and says it. It is at
+// the right on a fairway and in the middle on a tee: a title at 75, its rows from 103 on, 23 left of it.
+float g_contest_x = NAN;
+bool IsContest(float x, float y) { return y >= 70 && y <= 150 && (x >= 560 || std::fabs(x - g_contest_x) < 30); }  // (it slides in from the right)
+
 // A shot's result, which Landed says, and the aim marker's height before the HUD is up
 bool IsResult(const std::string& t, float x, float y) {
     if (!GolfOn()) return false;
     if (x < 200 && y >= 360 && y <= 390 && (Has(t, "YARD") || Has(t, "FEET") || Has(t, "FOOT") || Has(t, "INCH"))) return true;
     if (x < 60 && y >= 290 && y <= 310 && t == "REPLAY") return true;
+    if (IsContest(x, y)) return true;
     static const std::regex aim("^\\d+ ?(ft|in)$");
-    return y > 60 && y < 260 && std::regex_match(t, aim);
+    return y > 60 && y < 330 && std::regex_match(t, aim);
 }
 
 void Putting(const Hud& h);  // below
+void Contest(const std::vector<HudText>& texts);
+void MarkReset();
 void Aiming(const Hud& h);
 void ShotEnd();
 void Landed(const std::vector<HudText>& texts);
@@ -248,6 +257,7 @@ bool Frame(const std::vector<HudText>& texts) {
         g_mulligan = m;
     }
     Landed(texts);
+    Contest(texts);
     const HudText* club = nullptr;
     for (const HudText& t : texts)
         if (t.y >= 383 && t.y <= 393 && t.x < 150 && IsClub(t.text)) club = &t;
@@ -260,9 +270,12 @@ bool Frame(const std::vector<HudText>& texts) {
     if (fresh) ShotEnd(), g_stance_reset = true, g_aim_reset = true;  // each shot starts with the ball in the middle
     g_hud_up = true;
     Hud h = now;
-    if (fresh) h.read.clear();  // a new lie: the caddy reads it again
+    if (fresh) {  // a new lie: the caddy reads it again, and the hole's own panel comes later
+        h.read.clear(), h.hole.clear(), h.par.clear(), h.hcp.clear();
+        MarkReset();
+    }
     h.club = club->text;
-    static const std::regex nth_shot("^\\d+(ST|ND|RD|TH) shot$"), yds("^\\d+ yds$"), par("^PAR \\d$"),
+    static const std::regex nth_shot("^(\\d+(ST|ND|RD|TH) shot|(FOR|TO) .+)$"), yds("^\\d+ yds$"), par("^PAR \\d$"),
         hcp("^HCP \\d+$"), hole("^\\d+(st|nd|rd|th)$"), score("^(E|[+-]\\d+)$"), aim("^\\d+ ?ft$");
     for (const HudText& t : texts) {
         if (t.y >= 383 && t.y <= 393 && t.x >= 150 && t.x < 260) h.dist = t.text;
@@ -271,7 +284,7 @@ bool Frame(const std::vector<HudText>& texts) {
         else if (t.y >= 383 && t.y <= 393 && t.x >= 400) h.lie = t.text;
         else if (t.y >= 398 && t.y <= 408 && t.x >= 400) h.quality = t.text;
         else if (std::regex_match(t.text, nth_shot)) h.shot = t.text;
-        else if (std::regex_match(t.text, yds) || (t.y < 60 && t.x < 200 && std::regex_match(t.text, aim))) h.to_pin = t.text;  // feet on a green
+        else if ((t.y < 60 && t.x < 200 && std::regex_match(t.text, yds)) || (t.y < 60 && t.x < 200 && std::regex_match(t.text, aim))) h.to_pin = t.text;  // feet on a green
         else if (std::regex_match(t.text, par)) h.par = t.text;
         else if (std::regex_match(t.text, hcp)) h.hcp = t.text;
         else if (t.y < 60 && std::regex_match(t.text, hole)) h.hole = t.text;
@@ -292,7 +305,7 @@ bool Frame(const std::vector<HudText>& texts) {
         if (caddy)
             for (const HudText* t : box) h.read += (h.read.empty() ? "" : ". ") + t->text;
     }
-    const auto key = [](const Hud& a) { return a.club + "|" + a.dist + "|" + a.type + "|" + a.wind + "|" + a.lie + "|" + a.quality + "|" + a.shot + "|" + a.to_pin + "|" + a.read; };
+    const auto key = [](const Hud& a) { return a.club + "|" + a.dist + "|" + a.type + "|" + a.wind + "|" + a.lie + "|" + a.quality + "|" + a.shot + "|" + a.to_pin + "|" + a.read + "|" + a.hole; };
     still = key(h) == key(now) ? still + 1 : 0;
     now = h;
     if (fresh) pending_full = true;
@@ -309,11 +322,12 @@ bool Frame(const std::vector<HudText>& texts) {
     std::unique_lock lk(g_lock);
     g_hud = now;
     std::string say;
+    static std::string hole_said;
     const bool new_shot = pending_full || now.shot != g_said.shot || now.to_pin != g_said.to_pin;
     const int stance = g_stance_said.exchange(99);
     if (stance != 99) say = std::string(stance > 0 ? "locked, higher shot" : stance < 0 ? "locked, lower shot" : "locked, normal shot") + ", " + (new_shot ? "" : Words(now.dist));
     if (new_shot) {
-        if (now.hole != g_said.hole && !now.hole.empty()) say += HoleLine(now) + ". ";
+        if (now.hole != hole_said && !now.hole.empty()) say += HoleLine(now) + ". ", hole_said = now.hole;
         if (!g_putt_said.empty() && std::chrono::duration<float>(Clock::now() - g_putt_said_at).count() < 3) say = g_putt_said + ". " + say;
         g_putt_said.clear();
         say += Full(now);
@@ -321,6 +335,7 @@ bool Frame(const std::vector<HudText>& texts) {
     } else if (stance == 99) {
         if (now.club != g_said.club || now.dist != g_said.dist || now.type != g_said.type) say = ShotLine(now);
         if (now.wind != g_said.wind) say += (say.empty() ? "" : ". ") + WindWords(now.wind);
+        if (now.hole != hole_said && !now.hole.empty()) say += (say.empty() ? "" : ". ") + HoleLine(now), hole_said = now.hole;
         if (now.lie != g_said.lie) say += (say.empty() ? "" : ". ") + LieName(now.lie);
         if (now.read != g_said.read && !now.read.empty()) say += (say.empty() ? "" : ". ") + ReadWords(now.read);
     }
@@ -601,6 +616,47 @@ void Aiming(const Hud& h) {
     AccessSay(off == 0 ? std::string("aim straight") : "aim " + std::to_string(std::abs(off)) + (std::abs(off) == 1 ? " yard " : " yards ") + (off > 0 ? "right" : "left"));
 }
 
+namespace {
+std::atomic<bool> g_mark_reset{false};
+}
+
+// The number key's mark is for one shot: the next, from another place, starts at full power again
+void MarkReset() {
+    static Vec was{};
+    const Vec b = Guest(kBallAt);
+    if (std::hypot(b.x - was.x, b.z - was.z) > 0.1f) g_mark_reset = true;
+    was = b;
+}
+
+// The target's height against the ball, as the marker shows it without saying which way: "7 feet below you"
+std::string TargetHeight() {
+    const int ft = static_cast<int>(std::lround((Guest(kTargetAt).y - Guest(kBallAt).y) * 3));
+    if (std::abs(ft) > 500) return {};
+    return ft == 0 ? "level with you" : std::to_string(std::abs(ft)) + (std::abs(ft) == 1 ? " foot " : " feet ") + (ft > 0 ? "above you" : "below you");
+}
+
+// Off the green: how far the target is, where it is against the hole, and its height
+std::string TargetLine() {
+    const Vec b = Guest(kBallAt), t = Guest(kTargetAt), h = Guest(0x0039BE28);
+    const float hx = h.x - b.x, hz = h.z - b.z, tx = t.x - b.x, tz = t.z - b.z;
+    const float hl = std::hypot(hx, hz), tl = std::hypot(tx, tz);
+    if (!std::isfinite(hl + tl) || tl < 0.5f || tl > 700) return "no target";
+    const auto length = [](float yd) {
+        const bool feet = yd < 10;
+        const int n = static_cast<int>(std::lround(feet ? yd * 3 : yd));
+        return std::to_string(n) + (feet ? n == 1 ? " foot" : " feet" : " yards");
+    };
+    std::string s = "target " + length(tl) + " away";
+    if (hl > 0.5f && hl < 1000) {
+        const float along = (tx * hx + tz * hz) / hl - hl, side = (hx * tz - hz * tx) / hl;  // past the hole, right of it
+        s += std::fabs(side) * 3 < 0.5f ? ", in line with the hole" : ", " + length(std::fabs(side)) + (side > 0 ? " right" : " left") + (std::fabs(along) < 60 ? " of the hole" : " of the line to the hole");
+        if (std::fabs(along) * 3 < 0.5f) s += ", level with it";
+        else if (std::fabs(along) < 60) s += ", " + length(std::fabs(along)) + (along > 0 ? " past it" : " short of it");
+    }
+    const std::string height = TargetHeight();
+    return height.empty() ? s : s + ", " + height;
+}
+
 bool HudUp() { return GolfOn() && g_hud_up.load(); }
 
 // ---- the controls ---------------------------------------------------------------------------------------------
@@ -638,10 +694,10 @@ float PowerAt(float s, bool putt) {
     return 1;
 }
 
-// The backswing in sound: a tone that rises with the power, a tick at the number key's mark, a ding at the top
+// The backswing in sound: a tone that rises with the power, a ding at the number key's mark, and where that is short of full power a low knock at the top
 struct Tone {
     std::atomic<float> hz{0};     // 0: silent
-    std::atomic<int> ding{0};     // 1 the mark's tick, 2 the top's ding, 3 a boost's click
+    std::atomic<int> ding{0};     // 1 the mark's ding, 2 the top's knock, 3 a boost's click
     SDL_AudioStream* stream = nullptr;
     double phase = 0, ding_phase = 0;
     float vol = 0, last = 440, ding_vol = 0, ding_hz = 0, ding_fade = 0;
@@ -651,7 +707,7 @@ struct Tone {
         for (int left = need / 4; left > 0;) {
             const int n = std::min(left, 256);
             const float want = o.hz;
-            if (const int d = o.ding.exchange(0)) o.ding_hz = d == 2 ? 1760.f : d == 1 ? 1175.f : 2600.f, o.ding_vol = 0.35f, o.ding_fade = d == 2 ? 0.99975f : d == 1 ? 0.9985f : 0.998f, o.ding_phase = 0;
+            if (const int d = o.ding.exchange(0)) o.ding_hz = d == 1 ? 1760.f : d == 2 ? 440.f : 2600.f, o.ding_vol = d == 2 ? 0.45f : 0.35f, o.ding_fade = d == 1 ? 0.99975f : d == 2 ? 0.9992f : 0.998f, o.ding_phase = 0;
             for (int i = 0; i < n; i++) {
                 if (want > 0) o.last += (want - o.last) * 0.01f;
                 o.vol += ((want > 0 ? 0.14f : 0.f) - o.vol) * 0.004f;
@@ -860,7 +916,7 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
             Say(s);
             break;
         }
-        if (!g_hud.aim.empty()) s += ". aim point " + Words(g_hud.aim);
+        if (const std::string height = TargetHeight(); !height.empty()) s += ". target " + height;
         Say(s + (g_power < 100 ? ". mark at " + std::to_string(g_power) : ""));
         break;
     }
@@ -878,7 +934,7 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     case SDLK_T: {  // where the putting target is
         std::lock_guard hl(g_lock);
         if (Has(g_hud.club, "PUTTER") && g_green.ok) Say(TargetWords(g_green) + (OnMark(g_green, g_hud.read) ? ", on the mark" : "") + ". hole " + FeetInches(g_green.pin));
-        else Say("no target");
+        else Say(Has(g_hud.club, "PUTTER") ? "no target" : TargetLine());
         break;
     }
     }
@@ -957,6 +1013,41 @@ void LearnLie(const Hud& h) {
     if (g_dump) std::fprintf(stderr, "[ACCESS] golf: golfer %d on lie %u is %s, hole %.1f yds (%s)\n", who, code, h.lie.c_str(), std::hypot(hole.x - b.x, hole.z - b.z), h.to_pin.c_str());
 }
 
+namespace {
+std::string g_player;  // whose turn the panel shows, or last did
+}
+
+// A hole's result is written alone, "PAR", for whichever golfer has just holed out
+std::string WithName(const std::string& say) {
+    static const std::regex result("^((DOUBLE |TRIPLE |QUADRUPLE )?(BOGEY|EAGLE)|PAR|BIRDIE|ALBATROSS|HOLE IN ONE|[+]\\d+)$");
+    if (!GolfOn() || g_player.empty() || !std::regex_match(say, result)) return say;
+    return g_player.substr(std::min(g_player.find_first_not_of(' '), g_player.size())) + ": " + say;
+}
+
+void Contest(const std::vector<HudText>& texts) {
+    static std::string was;
+    static std::map<std::string, std::string> said;  // each box's words by its title: said again only when they change
+    static int still = 0;
+    std::vector<const HudText*> box;
+    g_contest_x = NAN;
+    for (const HudText& t : texts)
+        if (std::fabs(t.y - 75) < 2 && t.text.size() > 5)
+            for (const HudText& u : texts)
+                if (std::fabs(u.y - 103) < 2 && std::fabs(t.x - u.x - 23) < 4 && !u.text.empty()) g_contest_x = t.x;
+    for (const HudText& t : texts)
+        if (IsContest(t.x, t.y) && t.text.find_first_not_of(' ') != std::string::npos) box.push_back(&t);
+    if (box.empty()) return;
+    std::stable_sort(box.begin(), box.end(), [](const HudText* a, const HudText* b) { return a->y < b->y; });
+    std::string s;
+    for (size_t i = 0; i < box.size(); i++)
+        s += (i == 0 ? "" : std::fabs(box[i]->y - box[i - 1]->y) < 3 ? ", " : ". ") + (box[i]->text == "-" ? std::string("none") : i && box[i]->text.find_first_of("0123456789") == 0 ? Words(box[i]->text) : box[i]->text.substr(box[i]->text.find_first_not_of(' ')));
+    still = s == was ? still + 1 : 0;
+    was = s;
+    if (still != 4 || said[box[0]->text] == s) return;
+    said[box[0]->text] = s;
+    AccessSay(s);
+}
+
 void Landed(const std::vector<HudText>& texts) {
     static std::string name, prev;
     static int still = 0;
@@ -964,13 +1055,15 @@ void Landed(const std::vector<HudText>& texts) {
     std::string went, left;
     const HudText* top = nullptr;
     for (const HudText& t : texts) {
-        if (t.y >= 30 && t.y <= 40 && t.x < 150 && t.text.size() > 2 && (!top || t.x < top->x)) top = &t;
+        // (the name is the text before "2ND shot" or "FOR PAR"; the hole's panel is drawn in the same place)
+        static const std::regex turn("^(\\d+(ST|ND|RD|TH) shot|(FOR|TO) .+)$");
+        if (&t != &texts.back() && t.y >= 30 && t.y <= 40 && t.x < 150 && std::regex_match((&t + 1)->text, turn)) top = &t;
         if (t.x >= 200) continue;
         const bool length = Has(t.text, "YARD") || Has(t.text, "FEET") || Has(t.text, "FOOT") || Has(t.text, "INCH");
         if (t.y >= 360 && t.y <= 375 && length) went = t.text;
         if (t.y >= 378 && t.y <= 392 && Has(t.text, "TO PIN")) left = t.text.substr(0, t.text.find(" TO PIN"));
     }
-    if (top) name = top->text;
+    if (top) g_player = name = top->text;
     if (went.empty()) {
         prev.clear(), still = 0, done = false;
         return;
@@ -981,7 +1074,7 @@ void Landed(const std::vector<HudText>& texts) {
     done = true;
     const Vec ball = Guest(kLiveBall), hole = Guest(kHoleAt);
     const int who = BallOwner(ball);
-    std::string s = who > 0 ? (name.empty() ? "other golfer" : name) + ": " : "";
+    std::string s = who > 0 || (who < 0 && !name.empty()) ? (name.empty() ? "other golfer" : name) + ": " : "";
     s += Lower(went);
     if (who == 0 && g_shot_out && Has(went, "YARD")) {  // across the line it was aimed on
         const float ax = g_shot_aim.x - g_shot_from.x, az = g_shot_aim.z - g_shot_from.z, al = std::hypot(ax, az);
@@ -991,7 +1084,11 @@ void Landed(const std::vector<HudText>& texts) {
     if (who >= 0)
         if (const uint32_t code = LieCode(who); code < 16 && !g_lies[code].empty()) s += ", " + g_lies[code];
     if (left.empty() && who >= 0 && Sane(ball) && Sane(hole))
-        if (const float d = std::hypot(hole.x - ball.x, hole.z - ball.z); d > 20 && d < 700) left = std::to_string(std::lround(d)) + " yards";
+        if (const float d = std::hypot(hole.x - ball.x, hole.z - ball.z); d > 2 && d < 700) left = std::to_string(std::lround(d)) + " yards";
+    if (Has(left, "INCH") && left.find_first_of("0123456789") == std::string::npos && Sane(ball) && Sane(hole)) {  // the game leaves the number out
+        const int in = std::max(1, static_cast<int>(std::lround(std::hypot(hole.x - ball.x, hole.z - ball.z) * 36)));
+        left = std::to_string(in) + (in == 1 ? " inch" : " inches");
+    }
     if (!left.empty()) s += ", " + Lower(left) + " to the hole";
     AccessSay(s);
     if (g_dump) std::fprintf(stderr, "[ACCESS] golf: landed, golfer %d lie %u at %.1f %.1f, %s; %s\n", who, who < 0 ? 99 : LieCode(who), ball.x, ball.z, went.c_str(), left.c_str());
@@ -1035,6 +1132,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         g_stance_busy = false;
     }
     if (g_stance_reset.exchange(false)) g_stance = g_shape = 0;
+    if (g_mark_reset.exchange(false)) g_power = 100;
     // the mouse swing: the stick follows the mouse while the left button is held
 #if defined(__APPLE__)
     if (g_mouse_struck && std::chrono::duration<float>(now - g_mouse_through).count() < 0.2f) {
@@ -1133,7 +1231,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
                     std::fclose(f);
                 }
             tapped = back_s <= 0;  // the second Space ends the backswing
-            putt = is_putter, marked = power >= 1, topped = false;
+            putt = is_putter, marked = false, topped = power >= 1;
             if (tapped) back_s = kSwingLimit;
             g_down_go = false, g_swinging = true;
             g_boost_taps = g_boost_due = 0, g_backswing = tapped && !is_putter;
@@ -1195,8 +1293,14 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         static int dumps = 0;  // TEMP: guest RAM at the top of the backswing and after the stroke
         const float p = PowerAt(t, putt);
         g_tone.hz = tapped ? 260.f * std::pow(3.f, p) : 0.f;
-        if (tapped && !marked && p >= power) marked = true, g_tone.ding = 1;
-        if (tapped && !topped && p >= 1) topped = true, g_tone.ding = 2;
+        if (tapped && !marked && p >= power) {
+            marked = true, g_tone.ding = 1;
+            if (g_dump) std::fprintf(stderr, "[ACCESS] golf: ding for %d%% at %.3f s\n", g_power, t);
+        }
+        if (tapped && !topped && p >= 1) {
+            topped = true, g_tone.ding = 2;
+            if (g_dump) std::fprintf(stderr, "[ACCESS] golf: knock at %.3f s\n", t);
+        }
         if (tapped && !g_down_go && t >= back_s) {  // no second tap: the stick eased home, which is no stroke
             g_tone.hz = 0, g_backswing = false;
             phase = Phase::Ease, start = now;

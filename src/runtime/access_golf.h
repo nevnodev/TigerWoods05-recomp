@@ -15,6 +15,7 @@ struct HudText {
 // golf reader speaks itself; the menu reader then leaves the HUD's own texts alone (IsHud).
 bool Frame(const std::vector<HudText>& texts);
 bool IsHud(const std::string& text, float x, float y);
+std::string WithName(const std::string& say);  // "PAR": whose, before it
 bool IsResult(const std::string& text, float x, float y);  // left out whether or not the HUD is up
 
 // The shot HUD is up: it is the player's turn to aim and swing.

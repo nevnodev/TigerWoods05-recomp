@@ -196,8 +196,18 @@ std::string ColourName(uint32_t abgr, bool hair) {
         return hair && l >= 0.62f ? (l < 0.74f ? "dark blonde" : "blonde") : l < 0.2f ? "very dark brown" : l < 0.35f ? "dark brown" : l < 0.5f ? "brown" : l < 0.62f ? "light brown" : l < 0.74f ? "tan" : "pale";
     if (h >= 45 && h < 70) return l < 0.35f ? "dark gold" : l < 0.7f ? "blonde" : "light blonde";
     const char* name = h < 12 || h >= 340 ? (l < 0.35f ? "auburn" : "red") : h < 165 ? "green" : h < 195 ? "teal" : h < 255 ? "blue" : h < 290 ? "purple" : "pink";
-    const std::string shade = l < 0.3f ? "dark " : l > 0.72f ? "light " : "";
+    const std::string shade = l < 0.3f ? "dark " : sat < 0.4f ? "pale " : l > 0.72f ? "light " : "";
     return shade + name;
+}
+
+// The name with a number where the setting has shown another colour of that name ("blue 2"): a change is always heard.
+std::string SwatchName(const std::string& setting, uint32_t colour) {
+    static std::map<std::string, std::vector<uint32_t>> seen;
+    const std::string name = ColourName(colour, setting.find("HAIR") != std::string::npos);
+    std::vector<uint32_t>& same = seen[setting + "|" + name];
+    size_t i = std::find(same.begin(), same.end(), colour) - same.begin();
+    if (i == same.size()) same.push_back(colour);
+    return i ? name + " " + std::to_string(i + 1) : name;
 }
 
 // the texts on the line at y, left to right, each once
@@ -225,7 +235,7 @@ std::vector<std::string> Row(float y) {
         const Picture* swatch = nullptr;  // the nearest: the next row's swatch is only a line away
         for (const Picture& p : g_pictures)
             if (p.colour && p.x > label_x && std::fabs(p.y - y) <= kOnRow && (!swatch || std::fabs(p.y - y) < std::fabs(swatch->y - y))) swatch = &p;
-        if (swatch) row.push_back(ColourName(swatch->colour, row[0].find("HAIR") != std::string::npos));
+        if (swatch) row.push_back(SwatchName(row[0], swatch->colour));
     }
     return row;
 }
@@ -948,6 +958,7 @@ void Finish() {
         if (const size_t at = say.find("PRESS START"); at != std::string::npos && tw_input_keyboard_last()) say.replace(at, 11, "PRESS ENTER");
         for (const auto& [words, control] : {std::pair{"Black button", "BLACK"}, std::pair{"White button", "WHITE"}})   // the caddy's words for the old controller
             if (const size_t at = say.find(words); at != std::string::npos) say.replace(at, 12, KeyFor(control) + (tw_input_keyboard_last() ? " key" : ""));
+        say = access_golf::WithName(say);
         if (say.find_first_not_of(" .,") != std::string::npos) {
             AccessSay(Utf8(say));
             g_spoke = true;
