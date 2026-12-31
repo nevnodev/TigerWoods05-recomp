@@ -13,7 +13,6 @@
 // not leave the screen); a controller still works as ever.
 #include "access_typing.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,7 +37,6 @@ namespace {
 
 enum Event : uint32_t { kUp = 2, kDown = 3, kLeft = 4, kRight = 5, kB = 6, kA = 7, kY = 9 };  // the table at 0x29FD60
 constexpr uint32_t kMenus = 0x398D14;  // the menus' UI Studio context
-constexpr uint32_t kHeld = 0x398D24;   // each pad's buttons at the menus' last step: only what was not down is a press
 constexpr int kMovesPerChar = 60;
 
 bool Enabled() {
@@ -58,8 +56,7 @@ std::deque<char> g_queue;
 uint32_t g_lit = 0;         // the key last lit
 uint32_t g_field_text = 0;  // where the box's text is
 int g_shifts = 0;           // Shift / Caps pressed for the character at the front
-int g_busy = 0;             // frames the controllers' buttons are held off for
-int g_typed = 0;            // the same, after a character: the highlight's hop is not to be read out
+int g_typed = 0;            // frames until what was typed has been drawn: the highlight's hop is not to be read out
 int g_rest = 0;             // frames to wait: the keys are being redrawn
 const bool g_dump = [] { const char* v = std::getenv("TW05_ACCESS_DUMP"); return v && *v && *v != '0'; }();
 
@@ -151,7 +148,6 @@ void Publish(bool open, const std::vector<Key>& keys, const std::string& highlig
         return;
     }
     if (!open && g_open) g_queue.clear();  // what was typed for a keyboard that went away is not for the next screen
-    if (open && !g_open) g_busy = 30;  // see Step: the press that opened it is not for its first key, Done
     g_open = open && Enabled();
     g_keys = keys;
     g_highlighted = highlighted;
@@ -200,13 +196,8 @@ bool Drive() {
 
 void Step() {
     std::lock_guard lk(g_lock);
-    if (g_busy > 0) g_busy--;
     if (g_typed > 0) g_typed--;
     if (!g_open) return;
-    // a press left over from opening the keyboard came out as an A on Done, leaving it, or with the first character,
-    // putting it in twice: at first, and while characters go in, the controllers' buttons all count as down already
-    const auto hold = [] { std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(g_xbox_mem_offset) + kHeld), 0xFF, 8 * 4); };
-    if (g_busy > 0) hold();
     // TW05_TYPE_FILE=<file>: a test aid, as TW05_INPUT_HOLD is. Its text is typed, then the file is removed;
     // \n is Enter, \b Backspace, \e Escape
     static const char* type_file = std::getenv("TW05_TYPE_FILE");
@@ -232,8 +223,7 @@ void Step() {
     }
     while (!g_queue.empty()) {
         const char c = g_queue.front();
-        g_busy = std::max(g_busy, 6), g_typed = 6;
-        hold();
+        g_typed = 6;
         if (c == 27 || c == '\b') {
             g_queue.pop_front();
             Send(c == 27 ? kB : kY);
