@@ -191,6 +191,7 @@ bool IsHud(const std::string& t, float x, float y) {
 
 void Putting(const Hud& h);  // below
 void ShotEnd();
+std::atomic<bool> g_stance_reset{false};
 
 bool Frame(const std::vector<HudText>& texts) {
     if (!GolfOn()) return false;
@@ -219,7 +220,7 @@ bool Frame(const std::vector<HudText>& texts) {
         return false;
     }
     const bool fresh = g_hud_frames.exchange(0) > 30;  // came back after a shot or a menu
-    if (fresh) ShotEnd();
+    if (fresh) ShotEnd(), g_stance_reset = true;  // each shot starts with the ball in the middle
     g_hud_up = true;
     Hud h = now;
     if (fresh) h.read.clear();  // a new lie: the caddy reads it again
@@ -470,6 +471,8 @@ std::mutex g_in;  // the keys' and mouse's thread and the poll's
 std::deque<Pulse> g_pulses;
 int g_power = 100;            // percent, from the number keys
 bool g_swing_go = false;      // Space pressed
+int g_stance = 0;             // where the ball is in the stance: 0 middle, 1 forward (high), 2 back (low)
+int g_stance_go = 0;          // presses of E waiting
 int g_to_putter = 0;          // presses of club down left to reach the putter
 bool g_mouse_swing = false;   // left button held on a course
 float g_mouse_y = 0, g_mouse_x = 0;
@@ -544,14 +547,18 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     // come back once it is hit (spin in the air), and in the menus.
     case SDLK_W: case SDLK_A: case SDLK_S: case SDLK_D: case SDLK_J: case SDLK_K: case SDLK_L:
     case SDLK_KP_2: case SDLK_KP_4: case SDLK_KP_6: case SDLK_KP_8:
-        return true;
+        return down;  // (a release always goes through: one held since the ball was in the air would stay down)
+    case SDLK_E:  // the ball's place in the stance; its game panel left open by a bare press of Black eats the swing
+        if (Has([] { std::lock_guard hl(g_lock); return g_hud.club; }(), "PUTTER")) return false;
+        break;
     case SDLK_SPACE: case SDLK_COMMA: case SDLK_PERIOD: case SDLK_LEFTBRACKET: case SDLK_RIGHTBRACKET:
     case SDLK_SLASH: case SDLK_I: case SDLK_H: case SDLK_C: case SDLK_T:
         break;
     default:
         if (!digit) return false;
     }
-    if (!down || repeat) return true;
+    if (!down) return false;
+    if (repeat) return true;
     std::lock_guard lk(g_in);
     if (digit) {
         g_power = key == SDLK_0 ? 100 : (key - SDLK_0) * 10;
@@ -560,6 +567,7 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     }
     switch (key) {
     case SDLK_SPACE: g_swing_go = true; break;
+    case SDLK_E: g_stance_go = std::min(g_stance_go + 1, 2); break;
     case SDLK_COMMA: Push(kDpadDown); break;
     case SDLK_PERIOD: Push(kDpadUp); break;
     case SDLK_LEFTBRACKET: Push(0, kX); break;
@@ -642,7 +650,7 @@ void ShotEnd() {
 
 void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bool& changed) {
     if (!GolfOn()) return;
-    enum class Phase { Idle, Press, Release, Back, Through, Done };
+    enum class Phase { Idle, Press, Release, Back, Through, Done, Stance };
     static Phase phase = Phase::Idle;
     static Clock::time_point start;
     static Pulse current{};
@@ -673,7 +681,9 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         g_swing_go = false;
         g_mouse_swing = false;
         g_to_putter = 0;
+        g_stance_go = 0;
     }
+    if (g_stance_reset.exchange(false)) g_stance = 0;
     // the mouse swing: the stick follows the mouse while the left button is held
     if (g_mouse_swing) {
         float y = -g_mouse_y / kMouseFull, x = g_mouse_x / kMouseFull;
@@ -700,6 +710,15 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     }
     switch (phase) {
     case Phase::Idle:
+        if (g_stance_go > 0 && HudUp()) {
+            g_stance_go--;
+            g_stance = (g_stance + 1) % 3;
+            Say(g_stance == 1 ? "ball forward, higher shot" : g_stance == 2 ? "ball back, lower shot" : "ball in the middle");
+            phase = Phase::Stance;
+            start = now;
+            break;
+        }
+        g_stance_go = 0;
         if (g_swing_go && HudUp()) {
             g_swing_go = false;
             power = g_power / 100.f;
@@ -763,6 +782,9 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             start = now;
         }
         break;
+    case Phase::Stance:
+        if (t >= 1.7f) phase = Phase::Idle;
+        break;
     case Phase::Press:
         if (t >= 0.06f) phase = Phase::Release, start = now;
         break;
@@ -790,6 +812,12 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     }
     const float tt = std::chrono::duration<float>(now - start).count();
     switch (phase) {
+    case Phase::Stance:  // Black opens BALL POSITION, the stick holds a place in it (it springs back), Black keeps it
+        if (tt < 0.12f || (tt >= 1.1f && tt < 1.25f)) analog[kBlack] = 255;
+        ly = tt < 0.6f || g_stance == 0 ? 0 : g_stance == 1 ? 32767 : -32767;
+        lx = 0;
+        changed = true;
+        break;
     case Phase::Press:
         buttons |= current.buttons;
         if (current.analog >= 0) analog[current.analog] = 255;
