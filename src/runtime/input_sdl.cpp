@@ -30,6 +30,7 @@
 #include "tex_replace.h"
 
 extern "C" int tw_gfx_in_world(void);   // gfx_nv2a.cpp
+extern "C" int tw_access_opening(void);           // access_menus.cpp
 extern "C" int xbox_FramebufferKeyDown(int vk);   // keyboard.c
 #include "touch_pad.h"
 
@@ -422,6 +423,15 @@ extern "C" uint32_t xbox_InputGetState(uint32_t port, XboxInputState *state) {
         }
         XboxInputState kb{};
         if (xbox_InputKeyboardPoll(&kb)) {
+            // the opening screen takes only Start: Enter is it there, as it is what chooses everywhere else, and Space
+            // is not. The same press of Enter does not go on to choose the first thing after it.
+            static bool started = false;
+            const bool enter = xbox_FramebufferKeyDown(0x0D);
+            if (tw_access_opening()) {
+                kb.Gamepad.wButtons &= static_cast<uint16_t>(~kStart);
+                if (enter) kb.Gamepad.wButtons |= kStart, started = true;
+            } else if (!enter) started = false;
+            if (started) kb.Gamepad.bAnalogButtons[kA] = 0;
             if (have_pad)
                 xbox_InputMap_PadMerge(&state->Gamepad, &kb.Gamepad);
             else

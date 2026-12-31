@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstring>
 #include <array>
+#include <atomic>
 #include <map>
 #include <set>
 #include <string>
@@ -122,6 +123,7 @@ void RawFinish(const std::vector<Picture>& pics, const std::map<uint32_t, Pictur
 
 // the game's thread only
 std::vector<Text> g_texts;
+std::atomic<bool> g_opening{false};  // the opening screen, PRESS START, is up
 std::vector<Picture> g_pictures;
 int g_current = -1;  // the text element being drawn
 
@@ -606,6 +608,7 @@ void Finish() {
         // the course's legend for a hint (a button's picture beside it) comes and goes with every menu
         g_texts.erase(std::remove_if(g_texts.begin(), g_texts.end(), [](const Text& t) { return t.text == "GAMEPLAY HINT" && t.x < 100 && t.y > 250; }), g_texts.end());
     }
+    g_opening = std::any_of(g_texts.begin(), g_texts.end(), [](const Text& t) { return t.text == "PRESS START"; });
     const std::string title_now = TitleNow();
     const bool making = title_now == "GAME FACE II" || title_now == "GAMEFACE II" || title_now == "SET INITIAL SWING" || title_now == "CREATE-A-SWING" || title_now == "ATTRIBUTES";
     if (!making)
@@ -974,6 +977,8 @@ bool on() {
 }
 
 }  // namespace
+
+extern "C" int tw_access_opening(void) { return g_opening; }  // input_sdl.cpp
 
 // gen_wraps.h renames the lifted functions to sub_<va>_gen; these take their names, so every caller reaches them.
 // On entry g_esp points at the return address and the arguments follow it.
