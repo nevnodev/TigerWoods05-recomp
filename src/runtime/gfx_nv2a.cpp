@@ -2387,7 +2387,7 @@ bool bind_texture(const Nv2aTexture *tex) {
     }
     e.rb_seq = s.rb_seq;
     // A prompt-style switch re-uploads (replacement in or out).
-    const int style = tw_tex_style();
+    const int style = tw_tex_prompt_style();
     // Nor does the upload outlive a change of upscaler, mods or buttons.
     const int look = style | tw_ui_upscale_factor() << 4 | (tw_mods_on() ? 256 : 0) | (tw_input_pad_revision() & 0xFFFF) << 9;
     if (e.style != look) e.generation = 0;
@@ -4141,6 +4141,7 @@ void host_window_main() {
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP: {
+            if (ev.button.which != SDL_TOUCH_MOUSEID) tw_input_note_keyboard();
             // Only where a key binding names one. VK_LBUTTON ...: left, middle, right, X1, X2.
             static constexpr int kVk[] = {0, 0x01, 0x04, 0x02, 0x05, 0x06};
             if (ev.button.which != SDL_TOUCH_MOUSEID && ev.button.button < std::size(kVk))
@@ -4162,6 +4163,7 @@ void host_window_main() {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
             const bool down = ev.type == SDL_EVENT_KEY_DOWN;
+            if (down) tw_input_note_keyboard();
             if (access_typing::OnKey(static_cast<int>(ev.key.key), down && (!ev.key.repeat || ev.key.key == SDLK_BACKSPACE))) break;
             if (access_golf::OnKey(static_cast<int>(ev.key.key), down, ev.key.repeat, ev.key.mod) && down) break;
             if (down && !ev.key.repeat &&

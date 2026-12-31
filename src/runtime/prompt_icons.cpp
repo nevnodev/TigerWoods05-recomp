@@ -12,7 +12,10 @@
 #include "tex_replace.h"
 #include "settings.h"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +26,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <SDL3/SDL.h>
 
 namespace fs = std::filesystem;
 
@@ -195,6 +200,48 @@ bool load_sheets() {
     return ilib && read_sheets(cur);
 }
 
+// A key's cap with its name on it, in the sheet's Xbox cell, at four times the sheet's size.
+std::unique_ptr<TexReplacement> key_cap(std::string name) {
+    constexpr int kBig = 4, kW = kSide * kBig, kC = kCell * kBig;
+    static const std::map<std::string, std::string> kShort = {{"BACKSPACE", "BKSP"}, {"ESCAPE", "ESC"}, {"DELETE", "DEL"}, {"INSERT", "INS"}, {"PAGEUP", "PGUP"}, {"PAGEDOWN", "PGDN"}, {"CONTROL", "CTRL"}};
+    for (char &c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (const auto s = kShort.find(name); s != kShort.end()) name = s->second;
+    if (name.size() > 6) name.resize(6);
+    SDL_Surface *surface = SDL_CreateSurface(kW, kW, SDL_PIXELFORMAT_ABGR8888);
+    SDL_Renderer *to = surface ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+    std::unique_ptr<TexReplacement> r;
+    if (to) {
+        SDL_SetRenderDrawBlendMode(to, SDL_BLENDMODE_NONE);
+        SDL_SetRenderDrawColor(to, 0, 0, 0, 0);
+        SDL_RenderClear(to);
+        const auto box = [&](float in, float round, uint8_t v) {   // a filled box with cut corners
+            SDL_SetRenderDrawColor(to, v, v, v, 255);
+            for (float y = in; y < kC - in; ++y) {
+                const float edge = std::min(y - in, kC - in - 1 - y);
+                const float cut = edge < round ? round - std::sqrt(round * round - (round - edge) * (round - edge)) : 0;
+                const SDL_FRect line{kC + in + cut, y, kC - 2 * (in + cut), 1};
+                SDL_RenderFillRect(to, &line);
+            }
+        };
+        box(4, 18, 40);
+        box(9, 14, 235);
+        const float size = static_cast<float>(std::max<size_t>(name.size(), 1)) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+        const float wide = std::min(9.f, (kC - 26) / size), tall = std::min(9.f, std::max(wide, 5.f));   // a long name is narrow, not tiny
+        SDL_SetRenderScale(to, wide, tall);
+        SDL_SetRenderDrawColor(to, 20, 20, 20, 255);
+        SDL_RenderDebugText(to, (kC + (kC - size * wide) / 2) / wide, (kC - 8 * tall) / 2 / tall, name.c_str());
+        SDL_RenderPresent(to);
+        r = std::make_unique<TexReplacement>();
+        r->w = r->h = kW;
+        r->rgba.resize(static_cast<size_t>(kW) * kW * 4);
+        for (int y = 0; y < kW; ++y)
+            std::memcpy(&r->rgba[static_cast<size_t>(y) * kW * 4], static_cast<const uint8_t *>(surface->pixels) + y * surface->pitch, static_cast<size_t>(kW) * 4);
+    }
+    if (to) SDL_DestroyRenderer(to);
+    if (surface) SDL_DestroySurface(surface);
+    return r;
+}
+
 }  // namespace
 
 extern "C" void tw_prompt_icons_init(const char *game_dir) { g_game_dir = game_dir; }
@@ -204,6 +251,15 @@ const TexReplacement *tw_prompt_icon(uint64_t hash, int style) {
     int sheet = 0;
     while (sheet < kSheets && kSheet[sheet].hash != hash) ++sheet;
     if (sheet == kSheets) return nullptr;
+    if (style == 2) {   // the keyboard's
+        static constexpr const char *kControl[kTwPadButtons] = {"A", "B", "X", "Y", "WHITE", "BLACK", "", "", "BACK", "START", "", ""};
+        const std::string key = tw_input_key_name(kControl[kSheet[sheet].button[0]]);
+        if (key.empty()) return nullptr;
+        static std::map<std::string, std::unique_ptr<TexReplacement>> caps;
+        auto &cap = caps[key];
+        if (!cap) cap = key_cap(key);
+        return cap.get();
+    }
     const int ps = style == 1 ? 1 : 0, shown = kSheet[sheet].button[ps], button = tw_input_pad_map(shown);
     if (button == shown) return nullptr;
     static const bool ok = [] {

@@ -1072,6 +1072,19 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             if (std::chrono::duration<float>(now - trace_last).count() > 1.5f) std::fclose(trace), trace = nullptr;
         }
     }
+    {   // a swing with the stick, a controller's or the mouse's: back from the address, then through
+        static bool back = false;
+        static Clock::time_point off;   // when the stick was last off its middle
+        if (ly < -4000 || ly > 4000) off = now;
+        if (phase != Phase::Idle || g_panel) back = false;
+        else if (!back) {
+            if (ly < -20000 && HudUp()) back = true, ShotStart();
+        } else if (ly > 16000) {
+            back = false;
+            std::lock_guard hl(g_lock);
+            if (Has(g_hud.club, "PUTTER")) PuttStart();
+        } else if (std::chrono::duration<float>(now - off).count() > 0.3f) back = false, g_shot_out = false;  // let go: no swing
+    }
     PuttRoll();
     if (phase == Phase::Stance && (buttons & 0x0010)) {  // START: the pause menu must not find the stick held
         AccessSay("ball position closed");

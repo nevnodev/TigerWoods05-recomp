@@ -39,6 +39,7 @@
 #include "access_speech.h"
 #include "access_typing.h"
 #include "access_golf.h"
+#include "settings.h"
 
 extern "C" {
 extern ptrdiff_t g_xbox_mem_offset;
@@ -448,13 +449,8 @@ float Highlight(bool same_screen) {
 
 // ---- making a golfer: Game Face II, the clothes, the swing, the attributes
 
-// the key that presses one of the pad's buttons: RECOMP_KEY_<control>'s first, or the game's own (keyboard.c)
-std::string KeyFor(const char* control, const char* key) {
-    const char* v = std::getenv((std::string("RECOMP_KEY_") + control).c_str());
-    if (!v || !*v) return key;
-    const std::string keys = v;
-    return keys.substr(0, keys.find(','));
-}
+// what presses one of the pad's buttons: its key, or the controller's own button once that is used (input_sdl.cpp)
+std::string KeyFor(const char* control) { return tw_input_prompt_name(control); }
 
 // a text's words: a line's end is a stop where a sentence starts, and a run of spaces is where the game draws a
 // button's picture. The two that do both show Y ("Press Y To Purchase/Outfit Item", "ADVANCED options by pressing Y").
@@ -470,7 +466,7 @@ std::string Words(const std::string& text) {
                 if (text[j] == '.') { i = j; continue; }
                 if (std::isalnum(uint8_t(out.back())) && std::isupper(uint8_t(text[j]))) out += '.';
             } else if (j - i >= 6)
-                out += " " + (text.find("Purchase/Outfit") != std::string::npos || text.find("ADVANCED options") != std::string::npos ? KeyFor("Y", "V") : std::string("the button shown"));
+                out += " " + (text.find("Purchase/Outfit") != std::string::npos || text.find("ADVANCED options") != std::string::npos || text.find("ideal ball path") != std::string::npos ? KeyFor("Y") : std::string("the button shown"));
             out += ' ';
         }
         i = j;
@@ -560,7 +556,7 @@ void Shop(const std::string& title) {
     if (stock == "PURCHASED") own = true;
     std::string state = own ? (action.empty() ? "wearing it" : "you own it") : price.empty() ? stock : price;
     if (!own && !price.empty() && stock != "IN STOCK") state += ", " + stock;
-    if (!own && back && !advance) state = "Preview. " + KeyFor("B", "X") + ", back";
+    if (!own && back && !advance) state = "Preview. " + KeyFor("B") + ", back";
     const std::string place = trim(count->text), of = place.substr(0, place.find(' '));
     g_texts.erase(std::remove_if(g_texts.begin(), g_texts.end(), [&](const Text& t) { return std::find(drop.begin(), drop.end(), t.element) != drop.end(); }), g_texts.end());
     const std::string all = name + "|" + colour + "|" + maker + "|" + state + "|" + cash + "|" + category + "|" + place + (back ? "b" : "");
@@ -586,7 +582,7 @@ void Shop(const std::string& title) {
     if (line.empty()) return;
     if (hinted != title) {  // the screen's own button legends, once
         hinted = title;
-        line += ". " + KeyFor("Y", "V") + ", wear or buy. " + KeyFor("X", "C") + ", search. Enter, next screen";
+        line += ". " + KeyFor("Y") + ", wear or buy. " + KeyFor("X") + ", search. " + KeyFor("A") + ", next screen";
     }
     said_item = item, said_state = state, said_category = category, said_cash = cash;
     g_new_shop = line;
@@ -860,8 +856,8 @@ void Finish() {
             if (!cash.empty()) cash_said = cash;
             if (making && g_box.empty() && hinted != title_now) {  // the page's buttons that are not Enter or back, once
                 hinted = title_now;
-                if (title_now == "GAMEFACE II") line += ". " + KeyFor("X", "C") + ", slider to its lowest or highest. " + KeyFor("WHITE", "Q") + ", randomize";
-                if (title_now == "CREATE-A-SWING") line += ". " + KeyFor("X", "C") + ", restore default. " + KeyFor("Y", "V") + ", randomize";
+                if (title_now == "GAMEFACE II") line += ". " + KeyFor("X") + ", slider to its lowest or highest. " + KeyFor("WHITE") + ", randomize";
+                if (title_now == "CREATE-A-SWING") line += ". " + KeyFor("X") + ", restore default. " + KeyFor("Y") + ", randomize";
             }
             g_said = row;
             g_new_row = keyboard_new ? "Keyboard, " + line : line;
@@ -949,6 +945,9 @@ void Finish() {
         g_new_tab.clear();
         g_new_message.clear();
         g_new_row.clear();
+        if (const size_t at = say.find("PRESS START"); at != std::string::npos && tw_input_keyboard_last()) say.replace(at, 11, "PRESS ENTER");
+        for (const auto& [words, control] : {std::pair{"Black button", "BLACK"}, std::pair{"White button", "WHITE"}})   // the caddy's words for the old controller
+            if (const size_t at = say.find(words); at != std::string::npos) say.replace(at, 12, KeyFor(control) + (tw_input_keyboard_last() ? " key" : ""));
         if (say.find_first_not_of(" .,") != std::string::npos) {
             AccessSay(Utf8(say));
             g_spoke = true;

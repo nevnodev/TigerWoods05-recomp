@@ -24,6 +24,10 @@ struct TexReplacement {
 // title's own), 1 PlayStation. auto follows the gamepad on port 0.
 int tw_tex_style(void);
 
+// The style the button pictures are drawn in: as above, or 2, the keyboard's keys, while auto and the keyboard was
+// used last. (tw_tex_style stays the controller's: its buttons' layout goes by it.)
+int tw_tex_prompt_style(void);
+
 // Whether the PlayStation prompt pack (scripts/extract_ps2_prompts.py) is there.
 bool tw_tex_ps_pack(void);
 // w, h: the guest texture's size (a loading screen is matched by it, below).

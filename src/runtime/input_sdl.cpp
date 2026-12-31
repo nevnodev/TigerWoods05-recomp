@@ -344,6 +344,61 @@ int tw_input_spin() {
 extern "C" int xbox_InputKeyboardPoll(XboxInputState *out);
 extern "C" void xbox_InputMap_PadMerge(XboxGamepad *dst, const XboxGamepad *src);
 
+extern "C" int tw_input_port0_playstation(void);
+
+namespace {
+std::atomic<int> g_keyboard_last{-1};   // -1: nothing used yet
+
+struct Control { const char *name; int job; const char *key; };   // the key: keyboard.c's own
+constexpr Control kControls[] = {{"A", kTwPadA, "Z"}, {"B", kTwPadB, "X"}, {"X", kTwPadX, "C"}, {"Y", kTwPadY, "V"},
+                                 {"WHITE", kTwPadLb, "Q"}, {"BLACK", kTwPadRb, "E"}, {"START", kTwPadStart, "Enter"}, {"BACK", kTwPadBack, "Backspace"}};
+}  // namespace
+
+bool tw_input_keyboard_last() {
+    const int v = g_keyboard_last.load(std::memory_order_relaxed);
+    return v >= 0 ? v == 1 : !g_port0_open.load(std::memory_order_relaxed) && !tw_touch_shown();
+}
+void tw_input_note_keyboard() { g_keyboard_last = 1; }
+// a controller in use: a button, or a stick well off its middle, not one that only drifts
+static void note_pad(const XboxGamepad &g) {
+    bool used = g.wButtons != 0;
+    for (const uint8_t a : g.bAnalogButtons) used |= a >= 96;
+    for (const int16_t s : {g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY}) used |= s > 16000 || s < -16000;
+    if (used) g_keyboard_last = 0;
+}
+
+std::string tw_input_key_name(const char *control) {
+    for (const Control &c : kControls) {
+        if (std::strcmp(c.name, control) != 0) continue;
+        const char *v = std::getenv((std::string("RECOMP_KEY_") + control).c_str());
+        const std::string keys = v && *v ? v : c.key;
+        std::string best;   // of "Z,Enter" the one with a name
+        for (size_t i = 0; i <= keys.size();) {
+            const size_t j = std::min(keys.find(',', i), keys.size());
+            std::string k = keys.substr(i, j - i);
+            k.erase(0, k.find_first_not_of(' '));
+            if (best.empty() || (best.size() == 1 && k.size() > 1)) best = k;
+            i = j + 1;
+        }
+        return best;
+    }
+    return {};
+}
+
+std::string tw_input_prompt_name(const char *control) {
+    if (tw_input_keyboard_last()) return tw_input_key_name(control);
+    static constexpr const char *kXbox[] = {"A", "B", "X", "Y", "left bumper", "right bumper", "left trigger", "right trigger", "Back", "Start", "left stick", "right stick"};
+    static constexpr const char *kPlayStation[] = {"Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "Select", "Start", "L3", "R3"};
+    for (const Control &c : kControls) {
+        if (std::strcmp(c.name, control) != 0) continue;
+        int job = c.job;
+        if (tw_tex_style() == 1 && !tw_gfx_in_world() && (job == kTwPadB || job == kTwPadY)) job = job == kTwPadB ? kTwPadY : kTwPadB;   // as read_pad has it
+        if (tw_gfx_in_world() && tw_input_spin() == 0 && (job == kTwPadLb || job == kTwPadRb)) job = job == kTwPadLb ? kTwPadRb : kTwPadLb;
+        return (tw_input_port0_playstation() ? kPlayStation : kXbox)[tw_input_pad_map(job)];
+    }
+    return {};
+}
+
 extern "C" void xbox_InputInit(void) {
     std::lock_guard lk(g_lock);
     if (g_sdl_ok) return;
@@ -370,6 +425,7 @@ extern "C" uint32_t xbox_InputGetState(uint32_t port, XboxInputState *state) {
             Port &p = g_ports[port];
             if (p.pad) {
                 const XboxGamepad g = read_pad(p.pad);
+                if (port == 0) note_pad(g);
                 if (std::memcmp(&g, &p.last, sizeof g) != 0) {
                     p.last = g;
                     ++p.packet;
@@ -381,6 +437,7 @@ extern "C" uint32_t xbox_InputGetState(uint32_t port, XboxInputState *state) {
             TouchPadState t;
             if (port == 0 && touch_on_locked() && tw_touch_state(&t)) {
                 const XboxGamepad g = from_touch(t);
+                note_pad(g);
                 if (std::memcmp(&g, &g_touch_last, sizeof g) != 0) {
                     g_touch_last = g;
                     ++g_touch_packet;
@@ -404,6 +461,7 @@ extern "C" uint32_t xbox_InputGetState(uint32_t port, XboxInputState *state) {
         if (hold_file(h)) {
             if (std::memcmp(&h, &hold_last, sizeof h) != 0) {
                 hold_last = h;
+                note_pad(h);
                 ++hold_packet;
             }
             if (have_pad) {
@@ -432,9 +490,14 @@ extern "C" uint32_t xbox_InputGetState(uint32_t port, XboxInputState *state) {
                 if (enter) kb.Gamepad.wButtons |= kStart, started = true;
             } else if (!enter) started = false;
             if (started) kb.Gamepad.bAnalogButtons[kA] = 0;
-            if (have_pad)
+            if (have_pad) {
+                // a key beside a controller at rest is a change too, or the game does not look
+                static XboxGamepad was{};
+                static uint32_t changes = 0;
+                if (std::memcmp(&was, &kb.Gamepad, sizeof was) != 0) was = kb.Gamepad, ++changes;
                 xbox_InputMap_PadMerge(&state->Gamepad, &kb.Gamepad);
-            else
+                state->dwPacketNumber += changes;
+            } else
                 *state = kb;
             have_pad = true;
         }

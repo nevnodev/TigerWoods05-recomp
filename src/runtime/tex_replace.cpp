@@ -125,6 +125,11 @@ int tw_tex_style(void) {
     return tw_input_port0_playstation() ? 1 : 0;
 }
 
+int tw_tex_prompt_style(void) {
+    const int style = tw_tex_style();
+    return g_mode < 0 && tw_input_keyboard_last() ? 2 : style;
+}
+
 bool tw_tex_ps_pack(void) {
     std::call_once(g_once, init);
     return g_ps_pack;
@@ -146,14 +151,16 @@ void tw_tex_note_load_screen(const char *lang, int index) {
 
 const TexReplacement *tw_tex_replacement(uint64_t hash, int style, uint32_t w, uint32_t h) {
     std::call_once(g_once, init);
-    if (style < 0 || style >= kStyles) style = 0;
     std::lock_guard lk(g_mu);   // only on a (re)decode, never per draw
+    const TexReplacement *icon = tw_prompt_icon(hash, style);
+    if (style == 2) style = tw_tex_style();   // the keyboard has button pictures only
+    if (style < 0 || style >= kStyles) style = 0;
     const fs::path *file = nullptr;
     bool mod = false;
     if (auto it = g_mods.files.find(hash); it != g_mods.files.end() && tw_mods_on()) {
         file = &it->second;
         mod = true;
-    } else if (const TexReplacement *icon = tw_prompt_icon(hash, style)) {
+    } else if (icon) {
         return icon;
     } else if (auto jt = g_prompts[style].files.find(hash); jt != g_prompts[style].files.end()) {
         file = &jt->second;

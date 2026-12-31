@@ -34,6 +34,13 @@ int tw_gfx_window_mode();
 void tw_gfx_set_fps_title(bool on);
 // tex_replace.cpp: -1 auto, 0 Xbox, 1 PlayStation.
 void tw_tex_set_prompts(int mode);
+// input_sdl.cpp: whether the keyboard (or the mouse) was used last, not a controller; the window's thread notes a key.
+bool tw_input_keyboard_last();
+void tw_input_note_keyboard();
+// The key that presses a control (A B X Y BLACK WHITE START BACK): "Enter". And, for speech, that key or the
+// controller's button, whichever was used last.
+std::string tw_input_key_name(const char *control);
+std::string tw_input_prompt_name(const char *control);
 // ui_upscale.cpp: 0 off, 2 or 4.
 void tw_ui_upscale_set(int factor);
 // input_sdl.cpp. Spin: -1 follows the prompts, 0 PS2 (L1), 1 Xbox (R1).
