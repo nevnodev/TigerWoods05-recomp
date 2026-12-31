@@ -146,7 +146,12 @@ std::string Where(const Hud& h) {  // where the ball is
     return s;
 }
 
+std::string MarkWords(const std::string& r);  // below
+std::string g_putt_said;             // how a putt missed: said with the next putt's line too, if that comes at once
+Clock::time_point g_putt_said_at;
+
 std::string ReadWords(const std::string& r) {  // "AIM: 1 IN RIGHT. 3 FT 1 IN LONG": aim an inch right, putt it 3 feet 1 long
+    if (std::string exact = MarkWords(r); !exact.empty()) return exact;
     std::string s = Lower(r);
     if (s.rfind("aim: ", 0) == 0) s = "aim " + s.substr(5);
     static const std::regex in("(\\d+) in\\b"), ft("(\\d+) ft\\b");
@@ -303,6 +308,8 @@ bool Frame(const std::vector<HudText>& texts) {
     if (stance != 99) say = std::string(stance > 0 ? "locked, higher shot" : stance < 0 ? "locked, lower shot" : "locked, normal shot") + ", " + (new_shot ? "" : Words(now.dist));
     if (new_shot) {
         if (now.hole != g_said.hole && !now.hole.empty()) say += HoleLine(now) + ". ";
+        if (!g_putt_said.empty() && std::chrono::duration<float>(Clock::now() - g_putt_said_at).count() < 3) say = g_putt_said + ". " + say;
+        g_putt_said.clear();
         say += Full(now);
         pending_full = false;
     } else if (stance == 99) {
@@ -349,6 +356,7 @@ struct Green {
     float pin = 0;   // feet from the ball to the hole
     float past = 0;  // feet the target is past the hole (short: below 0)
     float side = 0;  // feet the target is right of the hole's line (left: below 0)
+    Vec hole{};
 };
 
 bool PinFeet(const std::string& to_pin) {
@@ -366,6 +374,7 @@ Green ReadGreen(const std::string& to_pin, const Vec& h) {
     g.pin = len * 3;
     g.past = (tx * ux + tz * uz) * 3 - g.pin;
     g.side = (ux * tz - uz * tx) * 3;
+    g.hole = h;
     // "15 ft": the same hole as the HUD's? The tutorial's panel has no distance to check by.
     g.ok = !PinFeet(to_pin) || std::fabs(std::atoi(to_pin.c_str()) - g.pin) < 2.5f;
     return g;
@@ -389,6 +398,95 @@ std::string TargetWords(const Green& g) {
 }
 
 Green g_green;                        // the last read, for the keys
+
+// A place on the green, as feet past the hole and right of its line
+bool Spot(const Vec& at, const Vec& ball, const Vec& hole, float& past, float& side) {
+    const float hx = hole.x - ball.x, hz = hole.z - ball.z, len = std::hypot(hx, hz);
+    if (!std::isfinite(at.x) || !std::isfinite(at.z) || len < 0.05f) return false;
+    const float ux = hx / len, uz = hz / len, tx = at.x - ball.x, tz = at.z - ball.z;
+    past = (tx * ux + tz * uz - len) * 3, side = (ux * tz - uz * tx) * 3;
+    return true;
+}
+
+// The caddy's mark itself. The tip on screen drops the fractions of an inch ("1 FT 4 IN" is 16.7 inches in lesson 13,
+// and 16 misses), so the exact place is read from the game's data, if it is the one the tip tells of.
+constexpr uint32_t kMarkAt = 0x0039E54C;
+bool Mark(const std::string& read, float& past, float& side) {
+    if (!g_green.ok || read.empty()) return false;
+    if (!Spot(Guest(kMarkAt), Guest(kBallAt), g_green.hole, past, side)) return false;
+    float tp = 0, ts = 0;
+    static const std::regex part("(?:(\\d+) FT)? ?(?:(\\d+) IN)? (LEFT|RIGHT|LONG|SHORT)");
+    bool any = false;
+    for (std::sregex_iterator it(read.begin(), read.end(), part), end; it != end; ++it) {
+        const auto& m = *it;
+        if (!m[1].matched && !m[2].matched) continue;
+        const float in = (m[1].matched ? std::stof(m[1]) * 12 : 0.f) + (m[2].matched ? std::stof(m[2]) : 0.f);
+        const std::string w = m[3];
+        (w == "LONG" || w == "SHORT" ? tp : ts) = w == "SHORT" || w == "LEFT" ? -in : in;
+        any = true;
+    }
+    return any && std::fabs(past * 12 - tp) < 1.2f && std::fabs(side * 12 - ts) < 1.2f;
+}
+
+bool OnMark(const Green& g, const std::string& read) {
+    float past, side;
+    const auto in = [](float ft) { return std::lround(ft * 12); };
+    return Mark(read, past, side) && in(g.past) == in(past) && in(g.side) == in(side);  // the same words
+}
+
+std::string MarkWords(const std::string& read) {
+    Green m;
+    if (!Mark(read, m.past, m.side)) return "";
+    const std::string s = TargetWords(m);  // "target 1 inch short, 1 foot 5 inches left"
+    return "caddy: aim " + s.substr(7);
+}
+
+// A putt on its way: where it ends up, in words. The ball in flight is not the one at address.
+constexpr uint32_t kLiveBall = 0x002DB2FC;
+bool g_rolling = false;
+Vec g_roll_from{}, g_roll_last{}, g_roll_hole{};
+float g_roll_near = 1e9f;
+Clock::time_point g_roll_start, g_roll_moved;
+std::atomic<bool> g_putt_over{false};  // the target goes back to the hole by itself
+
+void PuttStart() {
+    g_rolling = g_green.ok;
+    g_roll_from = g_roll_last = Guest(kBallAt), g_roll_hole = g_green.hole;
+    g_roll_near = 1e9f, g_roll_start = g_roll_moved = Clock::now();
+}
+
+void PuttRoll() {
+    if (!g_rolling) return;
+    const auto now = Clock::now();
+    const auto since = [&](Clock::time_point a) { return std::chrono::duration<float>(now - a).count(); };
+    const Vec b = Guest(kLiveBall);
+    const float moved = std::hypot(b.x - g_roll_last.x, b.z - g_roll_last.z) * 3;
+    const bool begun = std::hypot(g_roll_last.x - g_roll_from.x, g_roll_last.z - g_roll_from.z) * 3 > 0.3f;
+    const bool jumped = !std::isfinite(moved) || moved > 3;  // put back for another go, or on to the next tee
+    if (!jumped) {
+        if (moved > 0.002f) g_roll_moved = now;
+        g_roll_last = b;
+        g_roll_near = std::min(g_roll_near, std::hypot(b.x - g_roll_hole.x, b.z - g_roll_hole.z) * 3);
+    }
+    if (!begun) {
+        if (jumped) g_roll_last = b;
+        if (since(g_roll_start) > 6) g_rolling = false;
+        return;
+    }
+    const bool in = g_roll_near < 0.15f;
+    if (!in && !jumped && since(g_roll_moved) < 0.35f && since(g_roll_start) < 30) return;
+    g_rolling = false;
+    float past = 0, side = 0;
+    Spot(g_roll_last, g_roll_from, g_roll_hole, past, side);
+    std::string s = in ? "in the hole" : "missed";
+    if (!in) {
+        if (std::fabs(past) >= 1.f / 24) s += ", " + FeetInches(past) + (past > 0 ? " long" : " short");
+        if (std::fabs(side) >= 1.f / 24) s += ", " + FeetInches(side) + (side > 0 ? " right" : " left");
+    }
+    if (g_dump) std::fprintf(stderr, "[ACCESS] golf: putt over, nearest %.2f ft, %.2f past %.2f right%s\n", g_roll_near, past, side, jumped ? " (jumped)" : "");
+    AccessSay(s);
+    g_putt_said = in ? "" : s, g_putt_said_at = now, g_putt_over = true;
+}
 
 }  // namespace
 
@@ -434,10 +532,13 @@ void Putting(const Hud& h) {
     }
     if (!g.ok) return;
     // (a tap moves it by less than a tenth of an inch a frame, so what counts is the way from what was last said)
+    static int back = 0;  // a putt over: the target's own way back to the hole is not told
+    if (g_putt_over.exchange(false)) back = 240;
     const bool same = last.ok && std::fabs(g.past - last.past) < 0.001f && std::fabs(g.side - last.side) < 0.001f;
     static Green told;
     static int quiet = 0;
     if (!last.ok) told = g, quiet = 0;
+    if (back > 0 && --back > 0 && std::fabs(g.past) < 0.02f && std::fabs(g.side) < 0.02f) told = g, back = 0;
     quiet++;
     still = same ? still + 1 : 0;
     last = g;
@@ -445,11 +546,15 @@ void Putting(const Hud& h) {
     const auto inches = [](float ft) { return static_cast<int>(std::lround(ft * 12)); };
     const bool along = inches(g.past) != inches(told.past), across = inches(g.side) != inches(told.side);
     if (still >= 6 && !along && !across) quiet = 0;  // at rest
-    if ((along || across) && (still >= 6 || quiet >= 50)) {
+    static bool on_mark = false;
+    const bool on = still >= 6 && OnMark(g, h.read), reached = on && !on_mark;
+    if (still >= 6) on_mark = on;
+    if ((along || across || reached) && (still >= 6 || quiet >= 50)) {
         std::string s;
         if (along) s = inches(g.past) == 0 ? "level with the hole" : FeetInches(g.past) + (g.past > 0 ? " long" : " short");
         if (across) s += (s.empty() ? "" : ", ") + (inches(g.side) == 0 ? std::string("on line") : FeetInches(g.side) + (g.side > 0 ? " right" : " left"));
         told = g, quiet = 0;
+        if (on) s += s.empty() ? "on the mark" : ", on the mark";
         AccessSay(s);
     }
 }
@@ -512,12 +617,17 @@ std::atomic<bool> g_swinging{false};  // from the first Space until the stroke i
 // The time the stick is held back against the shot's distance, as measured (see Drive), and a putt's
 constexpr float kPower[] = {0.f, 0.21f, 0.40f, 0.61f, 0.91f, 1.f};
 constexpr float kHeld[] = {0.15f, 0.25f, 0.35f, 0.50f, 0.70f, 0.85f};
-constexpr float kPuttFull = 0.9f, kSwingLimit = 1.8f;
+constexpr float kSwingLimit = 1.8f;
+// A putt rolls a fifth of the way to its target at 0.25 s and about half at 0.4; between 0.45 and 0.6 it went all the
+// way or only half, and all of the way every time from 0.61 on (lessons 7 and 13), so its top is a little past that
+constexpr float kPuttPower[] = {0.f, 0.20f, 0.33f, 0.50f, 0.70f, 1.f};
+constexpr float kPuttHeld[] = {0.15f, 0.25f, 0.34f, 0.42f, 0.58f, 0.75f};
 float PowerAt(float s, bool putt) {
-    if (putt) return std::clamp(s < 0.6f ? s / 0.6f * 0.5f : 0.5f + (s - 0.6f) / 0.3f * 0.5f, 0.f, 1.f);
-    if (s <= kHeld[0]) return 0;
+    const auto& power = putt ? kPuttPower : kPower;
+    const auto& held = putt ? kPuttHeld : kHeld;
+    if (s <= held[0]) return 0;
     for (int i = 1; i < 6; i++)
-        if (s < kHeld[i]) return kPower[i - 1] + (kPower[i] - kPower[i - 1]) * (s - kHeld[i - 1]) / (kHeld[i] - kHeld[i - 1]);
+        if (s < held[i]) return power[i - 1] + (power[i] - power[i - 1]) * (s - held[i - 1]) / (held[i] - held[i - 1]);
     return 1;
 }
 
@@ -760,7 +870,7 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     }
     case SDLK_T: {  // where the putting target is
         std::lock_guard hl(g_lock);
-        if (Has(g_hud.club, "PUTTER") && g_green.ok) Say(TargetWords(g_green) + ". hole " + FeetInches(g_green.pin));
+        if (Has(g_hud.club, "PUTTER") && g_green.ok) Say(TargetWords(g_green) + (OnMark(g_green, g_hud.read) ? ", on the mark" : "") + ". hole " + FeetInches(g_green.pin));
         else Say("no target");
         break;
     }
@@ -779,8 +889,9 @@ void HumanError(float& back_s, float& side, bool putt) {
     static std::mt19937 rng(static_cast<uint32_t>(Clock::now().time_since_epoch().count()));
     if (scale <= 0) return;
     std::normal_distribution<float> n(0.f, 1.f);
-    if (!putt) back_s *= 1.f + std::clamp(n(rng), -2.f, 2.f) * 0.03f * scale;  // a putt is a full stroke to its target
-    side = std::clamp(n(rng), -2.f, 2.f) * (putt ? 0.01f : 0.08f) * scale;
+    if (putt) return;  // the player's own aim and timing decide a putt: an inch off is already a miss
+    back_s *= 1.f + std::clamp(n(rng), -2.f, 2.f) * 0.03f * scale;
+    side = std::clamp(n(rng), -2.f, 2.f) * 0.08f * scale;
 }
 
 Vec g_shot_from{}, g_shot_aim{};
@@ -880,6 +991,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
             if (std::chrono::duration<float>(now - trace_last).count() > 1.5f) std::fclose(trace), trace = nullptr;
         }
     }
+    PuttRoll();
     if (phase == Phase::Stance && (buttons & 0x0010)) {  // START: the pause menu must not find the stick held
         AccessSay("ball position closed");
         phase = Phase::Idle;
@@ -1000,6 +1112,10 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         if (tapped ? g_down_go : t >= back_s) {
             g_tone.hz = 0, g_backswing = false;
             phase = Phase::Through, start = now;
+            if (putt) {
+                std::lock_guard hl(g_lock);
+                PuttStart();
+            }
             if (tapped) {
                 AccessSay(std::to_string(static_cast<int>(std::lround(p * 100))) + " percent" + (g_boost_taps ? ", " + std::to_string(g_boost_taps) + (g_boost_taps == 1 ? " boost" : " boosts") : ""));
                 if (g_dump) std::fprintf(stderr, "[ACCESS] golf: down after %.3f s, %.0f%%\n", t, p * 100);
