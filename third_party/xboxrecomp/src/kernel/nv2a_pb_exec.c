@@ -285,6 +285,9 @@ typedef struct {
     int      border_color;              /* FORMAT: BORDER reads `border` */
     int      cube;                      /* FORMAT: six faces, not one    */
     int      valid;
+    /* The CLUT in host memory instead of at `palette` (a back end's copy:
+     * nv2a_backend_set_palette_source); NULL reads guest memory. */
+    const uint32_t *pal_host;
 } Texture;
 
 static struct {
@@ -935,33 +938,39 @@ static void current_render_state(Nv2aRenderState *r)
 }
 
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
+static int sample_tex(const Texture *t, uint32_t face_offset, uint32_t u, uint32_t v, uint32_t *argb);
 
+static const uint32_t *(*s_pal_source)(uint32_t palette_va);
+
+void nv2a_backend_set_palette_source(const uint32_t *(*fn)(uint32_t palette_va))
+{
+    s_pal_source = fn;
+}
+
+/* A Texture of its own, not s_gpu.texs[0]: a back end may decode on another
+ * thread while the executor goes on with its state. */
 int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
 {
-    Texture saved = s_gpu.texs[0];
+    Texture t;
     uint32_t x, y;
-    int ok = 1;
 
-    s_gpu.texs[0].offset = tex->offset;
-    s_gpu.texs[0].width  = tex->width;
-    s_gpu.texs[0].height = tex->height;
-    s_gpu.texs[0].pitch  = tex->pitch;
-    s_gpu.texs[0].color  = tex->color;
-    s_gpu.texs[0].addr_u = 3;
-    s_gpu.texs[0].addr_v = 3;
-    s_gpu.texs[0].palette = tex->palette;   /* 0: palettised formats fail */
-    s_gpu.texs[0].levels = 1;
-    s_gpu.texs[0].filter = 0;
-    s_gpu.texs[0].cube   = 0;
-    s_gpu.texs[0].valid  = 1;
-    for (y = 0; y < tex->height && ok; y++)
+    memset(&t, 0, sizeof t);
+    t.offset = tex->offset;
+    t.width  = tex->width;
+    t.height = tex->height;
+    t.pitch  = tex->pitch;
+    t.color  = tex->color;
+    t.addr_u = 3;
+    t.addr_v = 3;
+    t.palette = tex->palette;   /* 0: palettised formats fail */
+    t.pal_host = tex->palette && s_pal_source ? s_pal_source(tex->palette) : NULL;
+    t.levels = 1;
+    t.valid  = 1;
+    for (y = 0; y < tex->height; y++)
         for (x = 0; x < tex->width; x++)
-            if (!sample_texture(x, y, &argb_out[(size_t)y * tex->width + x])) {
-                ok = 0;
-                break;
-            }
-    s_gpu.texs[0] = saved;
-    return ok;
+            if (!sample_tex(&t, 0, x, y, &argb_out[(size_t)y * tex->width + x]))
+                return 0;
+    return 1;
 }
 
 /* Swizzled colour surfaces (SURFACE_FORMAT type 2, log2 width/height in bits
@@ -1328,7 +1337,7 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
     case 0x0B:                                      /* SZ_I8_A8R8G8B8 */
         if (!t->palette)
             return 0;
-        *argb = ((const uint32_t *)(mem + t->palette))[p[u]];
+        *argb = (t->pal_host ? t->pal_host : (const uint32_t *)(mem + t->palette))[p[u]];
         return 1;
 
     /* 32-bit, other channel orders. The name gives the byte order from the
@@ -3754,6 +3763,85 @@ static void xf_transform_share(int k, int n)
     }
 }
 
+/* RECOMP_FFP_GPU=0: fixed-function batches are transformed and lit here, on
+ * the CPU, as before. Otherwise a perspective fixed-function batch goes to a
+ * back end that runs programs as a program batch (pb.ffp), whose shader does
+ * what ffp_vertex and lit_color do. The CPU transform was about a third of the
+ * GPU thread at Tiger Woods PGA TOUR 2005's tees. An orthographic one, or
+ * one whose vertices come out at w = 1 (menu text, HUD panels and icons),
+ * stays here: the back end's 2D handling (widescreen placement of screen
+ * elements) reads its transformed vertices. */
+#define NV_FFP_GPU_MIN 96   /* indices: below this, a batch is first tested for being all behind */
+static int ffp_gpu(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_FFP_GPU");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+/* The constants of a fixed-function program batch:
+ *   c0-c3   composite matrix rows      c4      viewport offset (constant 59)
+ *   c5-c7   modelview rows 0-2         c8      lit, vertex colour, colour material, flip normals
+ *   c9      scene ambient, material alpha
+ *   c10     light enable mask (x)      c11+6i  light i: ambient, diffuse, direction,
+ *                                              position, (range, attenuation 0-2) */
+static float s_ffp_c[192][4];
+static float s_ffp_prev[192][4];
+static uint32_t s_ffp_rev = 0x80000000u;
+
+static void ffp_constants(int lit, int have_vc)
+{
+    const float *m = s_gpu.composite, *mv = (const float *)&s_reg[0x0480 / 4];
+    const float *off = nv2a_vsh_constant(59);
+    int i, k;
+
+    memset(s_ffp_c, 0, 64 * sizeof s_ffp_c[0]);
+    for (i = 0; i < 4; i++)
+        for (k = 0; k < 4; k++)
+            s_ffp_c[i][k] = m[4 * i + k];
+    for (k = 0; k < 3; k++)
+        s_ffp_c[4][k] = off[k];
+    for (i = 0; i < 3; i++)
+        for (k = 0; k < 4; k++)
+            s_ffp_c[5 + i][k] = mv[4 * i + k];
+    s_ffp_c[8][0] = lit ? 1.0f : 0.0f;
+    s_ffp_c[8][1] = have_vc ? 1.0f : 0.0f;
+    s_ffp_c[8][2] = (float)(s_reg[0x0298 / 4] & 0xFFFFu);
+    s_ffp_c[8][3] = ffp_flip_normals() ? 1.0f : 0.0f;
+    if (lit) {
+        const uint32_t mask = s_reg[0x03BC / 4];
+        s_ffp_c[9][0] = reg_f(0x0A10);
+        s_ffp_c[9][1] = reg_f(0x0A14);
+        s_ffp_c[9][2] = reg_f(0x0A18);
+        s_ffp_c[9][3] = reg_f(0x03B4);
+        s_ffp_c[10][0] = (float)(mask & 0xFFFFu);
+        for (i = 0; i < NV_LIGHTS; i++) {
+            const uint32_t b = 0x1000 + (uint32_t)i * 0x80;
+            float *L = s_ffp_c[11 + 6 * i];
+            if (!((mask >> (2 * i)) & 3))
+                continue;
+            for (k = 0; k < 3; k++) {
+                L[0 + k] = reg_f(b + 0x00 + 4 * k);
+                L[4 + k] = reg_f(b + 0x0C + 4 * k);
+                L[8 + k] = reg_f(b + 0x34 + 4 * k);
+                L[12 + k] = reg_f(b + 0x5C + 4 * k);
+            }
+            L[16] = reg_f(b + 0x24);
+            L[17] = reg_f(b + 0x68);
+            L[18] = reg_f(b + 0x6C);
+            L[19] = reg_f(b + 0x70);
+        }
+    }
+    if (memcmp(s_ffp_c, s_ffp_prev, 64 * sizeof s_ffp_c[0]) != 0) {
+        memcpy(s_ffp_prev, s_ffp_c, 64 * sizeof s_ffp_c[0]);
+        if (++s_ffp_rev == 0)
+            s_ffp_rev = 0x80000000u;
+    }
+}
+
 /* A back end with draw_program runs vertex programs itself: hand it the
  * batch untransformed -- the program, c[], the attribute arrays as they sit
  * in memory and the primitive as a triangle list -- instead of running the
@@ -3778,14 +3866,72 @@ static int backend_program_batch(void)
         off = e && e[0] == '0';
         near_z = !(z && z[0] == '0');
     }
-    if (off || !s_backend || !s_backend->draw_program || !batch_uses_program()
-        || nv2a_vsh_cxt_write() || n < 3)
+    int ffp = 0, ffp_textured = 0;
+    if (off || !s_backend || !s_backend->draw_program || n < 3)
         return 0;
+    if (!batch_uses_program()) {
+        const float *w = &s_gpu.composite[12];
+        if (!ffp_gpu() || !s_gpu.composite_set || (s_gpu.xf_mode & 3) == 2
+            || (w[0] == 0.0f && w[1] == 0.0f && w[2] == 0.0f && w[3] == 1.0f))
+            return 0;
+        /* A small batch that the CPU path would draw nothing of (every vertex
+         * behind the eye, or every one past the near plane: xf_convert's
+         * flags, which drop each of its triangles) is dropped here too, by
+         * position alone. Tiger Woods' HUD draws such 3D pieces between the
+         * letters of a line, which the back end holds until something else
+         * is drawn; sent on, they split the lines and the HUD's widescreen
+         * placement moved. A big batch is never all behind in practice. */
+        /* One quad or two triangles stays here: Tiger Woods draws its HUD's
+         * flat panels so, between the letters of a line, and the CPU path
+         * hands them on in a way that keeps the line whole (the back end's
+         * widescreen placement of the HUD depends on it). Costs nothing. */
+        if (n <= 6)
+            return 0;
+        if (n < NV_FFP_GPU_MIN) {
+            unsigned all = 3;
+            for (i = 0; i < n && all; i++) {
+                float p[4], cw, cz;
+                unsigned f = 0;
+                if (!fetch_attr(&s_gpu.attr[0], s_gpu.idx[i], p))
+                    return 0;
+                cw = w[0] * p[0] + w[1] * p[1] + w[2] * p[2] + w[3] * p[3];
+                cz = s_gpu.composite[8] * p[0] + s_gpu.composite[9] * p[1]
+                   + s_gpu.composite[10] * p[2] + s_gpu.composite[11] * p[3];
+                if (fabsf(cw) <= 1e-6f || cw - cw != 0.0f || cz - cz != 0.0f)
+                    return 0;            /* the CPU path's own cases */
+                if (cw < NV_CLIP_W)
+                    f |= 1;
+                if (near_z && cz < 0.0f && cw != 1.0f)
+                    f |= 2;
+                all &= f;
+            }
+            if (all)
+                return 1;               /* nothing of it would be drawn */
+        }
+        /* w = 1 at a vertex: a screen element through a camera (Tiger Woods'
+         * HUD panels, icons and letters), which the back end places as 2D
+         * from its transformed vertices (rhw 1) and holds a line of letters
+         * by. The first few vertices decide. */
+        for (i = 0; i < n && i < 4; i++) {
+            float p[4];
+            if (!fetch_attr(&s_gpu.attr[0], s_gpu.idx[i], p))
+                return 0;
+            /* By 1/w, as the back end sees it (rhw): a w a hair under 1 is
+             * 1 there too, and the HUD's icons come out so. */
+            if (1.0f / (w[0] * p[0] + w[1] * p[1] + w[2] * p[2] + w[3] * p[3]) == 1.0f)
+                return 0;
+        }
+        ffp = 1;
+    } else if (nv2a_vsh_cxt_write()) {
+        return 0;
+    }
     memset(&pb, 0, sizeof pb);
-    pb.program_len = nv2a_vsh_program(&pb.program, &pb.program_rev);
-    if (!pb.program_len)
-        return 0;
-    pb.constants = nv2a_vsh_constants(&pb.constants_rev);
+    if (!ffp) {
+        pb.program_len = nv2a_vsh_program(&pb.program, &pb.program_rev);
+        if (!pb.program_len)
+            return 0;
+        pb.constants = nv2a_vsh_constants(&pb.constants_rev);
+    }
     lo = hi = s_gpu.idx[0];
     for (i = 1; i < n; i++) {
         uint32_t x = s_gpu.idx[i];
@@ -3802,6 +3948,16 @@ static int backend_program_batch(void)
         Nv2aProgramAttr *o = &pb.attr[a];
         uint64_t start, bytes;
 
+        if (ffp) {
+            /* Only what ffp_vertex reads, from where it reads it; anything
+             * absent reads as fetch_attr's failure does (colour: white). */
+            if (a == 3) at = color_attr();
+            else if (a == 9) at = texcoord_attr();
+            else if (a != 0 && a != 2 && !(a >= 10 && a <= 12)) continue;
+            o->value[3] = 1.0f;
+            if (!at->size)
+                continue;
+        }
         if (!at->size) {                         /* current value, as transform_vertex */
             memcpy(o->value, s_gpu.imm_attr[a], sizeof o->value);
             continue;
@@ -3825,6 +3981,22 @@ static int backend_program_batch(void)
         o->size = at->size < 4 ? at->size : 4;
         o->stride = at->stride;
         o->bytes = (uint32_t)bytes;
+    }
+    if (ffp) {
+        const VertexAttr *tc = texcoord_attr();
+        int lit;
+        if (!pb.attr[0].data)
+            return 0;                            /* no position: ffp_vertex draws nothing */
+        if (!pb.attr[3].data)
+            pb.attr[3].value[0] = pb.attr[3].value[1] = pb.attr[3].value[2] = 1.0f;
+        lit = s_reg[0x0314 / 4] && pb.attr[2].data;
+        if (!lit)
+            memset(&pb.attr[2], 0, sizeof pb.attr[2]);
+        ffp_constants(lit, pb.attr[3].data != NULL);
+        pb.constants = (const float (*)[4])s_ffp_c;
+        pb.constants_rev = s_ffp_rev;
+        pb.ffp = 1;
+        ffp_textured = tc->offset && tc->stride;   /* as s_xf_no_tex */
     }
 
     if (!tri && !(tri = (uint32_t *)malloc(NV_MAX_INDICES * 3 * sizeof *tri)))
@@ -3884,9 +4056,23 @@ static int backend_program_batch(void)
     pb.fog_param[0] = s_gpu.fog_param[0];
     pb.fog_param[1] = s_gpu.fog_param[1];
 
-    backend_batch(&batch, &surf, &rs, &tex, 1);
+    backend_batch(&batch, &surf, &rs, &tex, ffp ? ffp_textured : 1);
     batch.program = &pb;
-    {
+    if (ffp) {
+        /* The stages backend_flush gives the CPU path's batch: 2D ones only. */
+        static Nv2aTexture fstex[4];
+        int st;
+        if (ffp_textured)
+            backend_stage_textures(&batch, fstex);
+        for (st = 1; st < 4; st++) {
+            const Texture *t = &s_gpu.texs[st];
+            pb.stage_tc_scale[st][0] = pb.stage_tc_scale[st][1] = 1.0f;
+            if (tex_size_from_format(t->color)) {
+                pb.stage_tc_scale[st][0] = (float)t->width;
+                pb.stage_tc_scale[st][1] = (float)t->height;
+            }
+        }
+    } else {
         /* Stages 1-3: a back end that samples them gets the texture of each
          * PROJECT2D/3D stage (MLB 2K5's stadium video boards composite
          * through stage 1) and of each CUBEMAP stage (player models'
@@ -3929,6 +4115,14 @@ static int backend_program_batch(void)
     }
     if (!s_backend->draw_program(&surf, &batch))
         return 0;
+    if (ffp) {
+        s_gpu.batches_ffp++;
+        s_gpu.tris_drawn += m / 3;
+        if (s_gpu.texs[0].valid && ffp_textured)
+            note_texture_use();
+        note_drawn();
+        return 1;
+    }
     s_gpu.batches_program++;
     s_gpu.verts_program += n;
     s_gpu.tris_drawn += m / 3;
@@ -4458,7 +4652,9 @@ static void draw_primitive(void)
         }
     }
 
-    if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
+    static int draw_verbose = -1;  /* cached: this runs for every draw, and getenv scans the environment */
+    if (draw_verbose < 0) draw_verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+    if (draw_verbose) {
         static int shown;
         if (shown++ < 6) {
             fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
@@ -4966,6 +5162,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * held 0xFF000000 at times, which put the write outside guest memory). */
     if (subch == 0 && method == 0x1D70 && s_sem_va) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+        if (s_backend && s_backend->semaphore) {
+            s_backend->semaphore(s_sem_va, param);
+            return;
+        }
         *(volatile uint32_t *)(mem + s_sem_va) = param;
         return;
     }

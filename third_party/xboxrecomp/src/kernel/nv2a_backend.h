@@ -145,6 +145,11 @@ typedef struct {
      * products read the stage 0 texel. */
     uint32_t stage_mode[4];
     uint32_t dot_map;
+    /* 1: no program -- the fixed-function transform and lighting, as the CPU
+     * path's ffp_vertex does it, with its inputs in constants (layout in
+     * nv2a_pb_exec.c, ffp_constants) and the inputs it reads in attr[0]
+     * position, [2] normal, [3] colour, [9]-[12] texture coordinates 0-3. */
+    uint32_t ffp;
 } Nv2aProgramBatch;
 
 typedef struct {
@@ -188,6 +193,12 @@ typedef struct {
      * guest address `report` -- a 64-bit time stamp, the count, then 0 for
      * "done" -- now or some frames later. */
     void (*visibility)(int op, uint32_t report);
+    /* Optional: BACK_END_WRITE_SEMAPHORE_RELEASE. A back end that draws on a
+     * thread of its own, behind the executor, writes `value` to guest address
+     * `va` once it has drawn everything sent before -- the title reuses
+     * memory (vertices, textures) a fence says the GPU is done with. NULL:
+     * the executor writes it at once, as it executes the method. */
+    void (*semaphore)(uint32_t va, uint32_t value);
 } Nv2aBackend;
 
 enum { NV2A_VIS_BEGIN, NV2A_VIS_END, NV2A_VIS_REPORT };
@@ -210,6 +221,13 @@ void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
  * Handles every format the executor can sample (swizzled, linear, DXT).
  * Returns 0 if the format is not supported. */
 int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
+
+/* Where nv2a_backend_decode_texture reads a palettised texture's 256-entry
+ * palette from: fn(guest address) returns a host copy, or NULL for guest
+ * memory. A back end that decodes behind the executor passes the palette as
+ * it was when the draw was sent (a title may rewrite it before the back end
+ * gets there). NULL: always guest memory. */
+void nv2a_backend_set_palette_source(const uint32_t *(*fn)(uint32_t palette_va));
 
 /* Whether a back end may write `bytes` of surface at guest address `base`
  * back to guest memory (its readbacks): 0 when the span overlaps the loaded
