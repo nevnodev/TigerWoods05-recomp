@@ -319,6 +319,10 @@ struct Green {
     float side = 0;  // feet the target is right of the hole's line (left: below 0)
 };
 
+bool PinFeet(const std::string& to_pin) {
+    return !to_pin.empty() && std::isdigit(static_cast<unsigned char>(to_pin[0])) && Has(to_pin, "ft");
+}
+
 Green ReadGreen(const std::string& to_pin, const Vec& h) {
     Green g;
     const Vec b = Guest(kBallAt), t = Guest(kTargetAt);
@@ -330,8 +334,8 @@ Green ReadGreen(const std::string& to_pin, const Vec& h) {
     g.pin = len * 3;
     g.past = (tx * ux + tz * uz) * 3 - g.pin;
     g.side = (ux * tz - uz * tx) * 3;
-    const int hud = std::atoi(to_pin.c_str());  // "15 ft": the same hole as the HUD's?
-    g.ok = std::fabs(hud - g.pin) < 2.5f;
+    // "15 ft": the same hole as the HUD's? The tutorial's panel has no distance to check by.
+    g.ok = !PinFeet(to_pin) || std::fabs(std::atoi(to_pin.c_str()) - g.pin) < 2.5f;
     return g;
 }
 
@@ -392,7 +396,14 @@ void Putting(const Hud& h) {
     static Vec hole{};
     static std::string hole_for;  // the putt the hole was found for
     static int settle = 0;
-    const std::string putt = h.hole + "|" + h.shot + "|" + h.to_pin;
+    std::string putt = h.hole + "|" + h.shot + "|" + h.to_pin;
+    const bool feet = PinFeet(h.to_pin);
+    if (!feet) {  // the tutorial's putts: no hole, shot or distance on screen, so a putt is where its ball lies
+        const Vec b = Guest(kBallAt);
+        char at[64];
+        std::snprintf(at, sizeof at, "ball %.1f %.1f", b.x, b.z);
+        putt = at;
+    }
     if (putt != hole_for) {  // a new putt: its target starts on the hole once it holds still
         static Vec prev{};
         const Vec b = Guest(kBallAt), t = Guest(kTargetAt);
@@ -400,9 +411,9 @@ void Putting(const Hud& h) {
         prev = t;
         const float d = std::hypot(t.x - b.x, t.z - b.z) * 3;
         const int hud = std::atoi(h.to_pin.c_str());
-        const bool feet = !h.to_pin.empty() && std::isdigit(static_cast<unsigned char>(h.to_pin[0])) && Has(h.to_pin, "ft");
-        if (settle >= 5 && feet && std::fabs(d - hud) < 2.5f) {
+        if (feet ? settle >= 5 && std::fabs(d - hud) < 2.5f : settle >= 20 && d > 0.5f && d < 150.f) {
             hole = t, hole_for = putt, last = {};
+            if (g_dump) std::fprintf(stderr, "[ACCESS] golf: hole found, %.1f feet (%s)\n", d, putt.c_str());
         } else {
             std::lock_guard lk(g_lock);
             g_green = {};
