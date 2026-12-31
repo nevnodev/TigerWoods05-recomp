@@ -264,6 +264,12 @@ void (sub_00113430)(void);
 #define TW05_WRAP_00115230_void sub_00115230_gen(void)
 #define TW05_WRAP_00115230_ (sub_00115230)()
 void (sub_00115230)(void);
+/* sub_00112E30 (recomp_0022.c): the menus' step, once a frame. access_typing.cpp
+ * puts typed characters in ahead of it. */
+#define sub_00112E30(x) TW05_WRAP_00112E30_##x
+#define TW05_WRAP_00112E30_void sub_00112E30_gen(void)
+#define TW05_WRAP_00112E30_ (sub_00112E30)()
+void (sub_00112E30)(void);
 /* The title's other XOnline / XNet entry points: traced, not answered. */
 #include "live_trace_wraps.h"
 

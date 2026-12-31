@@ -414,21 +414,10 @@ extern "C" uint32_t xbox_InputGetState(uint32_t port, XboxInputState *state) {
                 have_pad = true;
             }
         }
-        // typing on the game's keyboard with the PC keyboard (access_typing.cpp): its presses, and the keys' own
-        // bindings held off while the keyboard is up
-        static uint32_t typing_packet = 0;
-        static uint16_t typing_last = 0;
-        XboxGamepad t{};
-        if (access_typing::Drive(t.wButtons, t.bAnalogButtons)) {
-            const uint16_t sig = static_cast<uint16_t>(t.wButtons | (t.bAnalogButtons[kA] ? 0x100 : 0) | (t.bAnalogButtons[kB] ? 0x200 : 0));
-            if (sig != typing_last) typing_last = sig, ++typing_packet;
-            if (have_pad) {
-                xbox_InputMap_PadMerge(&state->Gamepad, &t);
-                state->dwPacketNumber += typing_packet;
-            } else {
-                state->Gamepad = t;
-                state->dwPacketNumber = typing_packet;
-            }
+        // typing on the game's keyboard with the PC keyboard (access_typing.cpp): the keys' own bindings
+        // are held off while the keyboard is up
+        if (access_typing::Drive()) {
+            if (!have_pad) state->Gamepad = {}, state->dwPacketNumber = 0;
             return kErrorSuccess;
         }
         XboxInputState kb{};

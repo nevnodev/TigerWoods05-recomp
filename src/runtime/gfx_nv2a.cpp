@@ -4162,7 +4162,7 @@ void host_window_main() {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
             const bool down = ev.type == SDL_EVENT_KEY_DOWN;
-            if (access_typing::OnKey(static_cast<int>(ev.key.key), down && !ev.key.repeat)) break;
+            if (access_typing::OnKey(static_cast<int>(ev.key.key), down && (!ev.key.repeat || ev.key.key == SDLK_BACKSPACE))) break;
             if (access_golf::OnKey(static_cast<int>(ev.key.key), down, ev.key.repeat, ev.key.mod) && down) break;
             if (down && !ev.key.repeat &&
                 (ev.key.key == SDLK_F11 || (ev.key.key == SDLK_RETURN && (ev.key.mod & SDL_KMOD_ALT)))) {

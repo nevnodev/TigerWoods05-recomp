@@ -130,6 +130,7 @@ std::vector<uint32_t> g_last_screen;          // its text elements, to tell a ch
 std::set<uint32_t> g_box;                     // a message box's own texts while one is up
 std::string g_message;                        // its words
 std::string g_field;                          // a text box's words
+uint32_t g_field_text = 0;                    // and where the game has them
 std::vector<std::pair<uint32_t, uint32_t>> g_styled;  // texts given a style this frame (element, style)
 uint32_t g_focus = 0;                         // a text the game styled as the chosen row's (Vital Info)
 uint32_t g_lit = 0;                           // the bar behind a row that lit up last (EA SPORTS TRAX's songs)
@@ -803,10 +804,10 @@ void Finish() {
             uint16_t flags = 0;
             for (const Text& t : g_texts) if (t.text == g_key && InRows(t)) flags = t.flags;
             for (const Text& t : g_texts)
-                if (InRows(t) && t.flags == flags) keys.push_back({t.text, t.x, t.y});
+                if (InRows(t) && t.flags == flags) keys.push_back({t.text, t.x, t.y, t.element});
         }
         for (const Text& t : g_texts) if (t.flags == kField) field = t.text;
-        access_typing::Publish(!g_key.empty(), keys, g_key, field);
+        access_typing::Publish(!g_key.empty(), keys, g_key, field, g_field_text);
     }
     const bool typing = access_typing::Busy();  // the highlight hops across the keys: only the text box is read
     if (typing && !g_key.empty()) g_said = {KeyName(g_key)};  // where typing leaves the highlight was just said as typed
@@ -997,6 +998,7 @@ extern "C" void sub_0017E850(void) {  // the font: draw a string (x, y, text)
         Text& t = g_texts[size_t(g_current)];
         if (t.text.empty()) {
             t.text = kernel::ReadCString(kernel::R32(g_esp + 12), 400);
+            if (t.flags == kField) g_field_text = kernel::R32(g_esp + 12);
             t.x = F(kState + 48);
             t.y = F(kState + 52);
         }
@@ -1042,6 +1044,10 @@ extern "C" void sub_00115230(void) {  // UI Studio: a text element's handler (el
                       (d >= 0x1000 && d < 0x84000000) ? kernel::R32(d) : 0);
         const uint32_t key = kernel::R32(g_esp + 4) * 31 + kernel::R32(g_esp + 8);
         if (last[key] != b) { last[key] = b; if (g_raw_ops.size() < 40) g_raw_ops.push_back(b); }
+    }
+    if (on() && kernel::R32(g_esp + 8) == 0 && kernel::R32(g_esp + 12) == 4) {  // op 0: its colour; a lit key's text is black
+        const uint32_t data = kernel::R32(g_esp + 16);
+        if (data >= 0x1000 && data < 0x84000000 && !kernel::R32(data) && !kernel::R32(data + 4) && !kernel::R32(data + 8)) access_typing::OnLit(kernel::R32(g_esp + 4));
     }
     if (on() && kernel::R32(g_esp + 8) == 8) {
         const uint32_t data = kernel::R32(g_esp + 16);
