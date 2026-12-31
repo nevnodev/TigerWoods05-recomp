@@ -556,6 +556,57 @@ std::mutex g_in;  // the keys' and mouse's thread and the poll's
 std::deque<Pulse> g_pulses;
 int g_power = 100;            // percent, from the number keys
 bool g_swing_go = false;      // Space pressed
+bool g_down_go = false;       // Space again: the downswing
+std::atomic<bool> g_swinging{false};  // from the first Space until the stroke is over: Space is the swing's, HUD or not
+
+// The time the stick is held back against the shot's distance, as measured (see Drive), and a putt's
+constexpr float kPower[] = {0.f, 0.21f, 0.40f, 0.61f, 0.91f, 1.f};
+constexpr float kHeld[] = {0.15f, 0.25f, 0.35f, 0.50f, 0.70f, 0.85f};
+constexpr float kPuttFull = 0.9f, kSwingLimit = 1.8f;
+float PowerAt(float s, bool putt) {
+    if (putt) return std::clamp(s < 0.6f ? s / 0.6f * 0.5f : 0.5f + (s - 0.6f) / 0.3f * 0.5f, 0.f, 1.f);
+    if (s <= kHeld[0]) return 0;
+    for (int i = 1; i < 6; i++)
+        if (s < kHeld[i]) return kPower[i - 1] + (kPower[i] - kPower[i - 1]) * (s - kHeld[i - 1]) / (kHeld[i] - kHeld[i - 1]);
+    return 1;
+}
+
+// The backswing in sound: a tone that rises with the power, a tick at the number key's mark, a ding at the top
+struct Tone {
+    std::atomic<float> hz{0};     // 0: silent
+    std::atomic<int> ding{0};     // 1 the mark's tick, 2 the top's ding
+    SDL_AudioStream* stream = nullptr;
+    double phase = 0, ding_phase = 0;
+    float vol = 0, last = 440, ding_vol = 0, ding_hz = 0, ding_fade = 0;
+    static void SDLCALL Fill(void* self, SDL_AudioStream* out, int need, int) {
+        Tone& o = *static_cast<Tone*>(self);
+        float buf[256];
+        for (int left = need / 4; left > 0;) {
+            const int n = std::min(left, 256);
+            const float want = o.hz;
+            if (const int d = o.ding.exchange(0)) o.ding_hz = d == 2 ? 1760.f : 1175.f, o.ding_vol = 0.35f, o.ding_fade = d == 2 ? 0.99975f : 0.9985f, o.ding_phase = 0;
+            for (int i = 0; i < n; i++) {
+                if (want > 0) o.last += (want - o.last) * 0.01f;
+                o.vol += ((want > 0 ? 0.14f : 0.f) - o.vol) * 0.004f;
+                o.phase += o.last / 48000.0, o.ding_phase += o.ding_hz / 48000.0;
+                o.phase -= std::floor(o.phase), o.ding_phase -= std::floor(o.ding_phase);
+                buf[i] = o.vol * std::sin(6.2831853f * static_cast<float>(o.phase)) + o.ding_vol * std::sin(6.2831853f * static_cast<float>(o.ding_phase));
+                o.ding_vol *= o.ding_fade;
+            }
+            SDL_PutAudioStreamData(out, buf, n * 4);
+            left -= n;
+        }
+    }
+    void Open() {
+        static bool tried = false;
+        if (tried) return;
+        tried = true;
+        const SDL_AudioSpec spec{SDL_AUDIO_F32, 1, 48000};
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO)) stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, Fill, this);
+        if (stream) SDL_ResumeAudioStreamDevice(stream);
+        else std::fprintf(stderr, "[ACCESS] golf: no swing tone: %s\n", SDL_GetError());
+    }
+} g_tone;
 int g_shape = 0;              // the next full shot's curve: -1 a draw (left), 1 a fade (right)
 bool g_boost = false;         // the next full shot has the power boost: White tapped in the backswing
 int g_stance = 0;             // where the ball is in the stance: 0 middle, 1 forward (high), 2 back (low)
@@ -658,6 +709,13 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
         }
         return true;
     }
+    if (key == SDLK_SPACE && g_swinging) {  // the second tap; the HUD is gone by now, and Space's own binding is pause
+        if (down && !repeat) {
+            std::lock_guard lk(g_in);
+            g_down_go = true;
+        }
+        return down;
+    }
     if (!HudUp()) return false;
     const bool digit = key >= SDLK_0 && key <= SDLK_9;
     switch (key) {
@@ -685,11 +743,14 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     std::lock_guard lk(g_in);
     if (digit) {
         g_power = key == SDLK_0 ? 100 : (key - SDLK_0) * 10;
-        Say("power " + std::to_string(g_power));
+        Say("mark at " + std::to_string(g_power));
         return true;
     }
     switch (key) {
-    case SDLK_SPACE: g_swing_go = true; break;
+    case SDLK_SPACE:
+        if (g_walk) Say("still aiming");  // the club would start back at a moment the player did not pick
+        else g_swing_go = true;
+        break;
     case SDLK_A: case SDLK_D: case SDLK_B: {
         {
             std::lock_guard hl(g_lock);
@@ -725,7 +786,7 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
             break;
         }
         if (!g_hud.aim.empty()) s += ". aim point " + Words(g_hud.aim);
-        Say(s + ". power " + std::to_string(g_power));
+        Say(s + (g_power < 100 ? ". mark at " + std::to_string(g_power) : ""));
         break;
     }
     case SDLK_H: {
@@ -788,7 +849,7 @@ void ShotEnd() {
 
 void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bool& changed) {
     if (!GolfOn()) return;
-    enum class Phase { Idle, Press, Release, Back, Through, Done, Stance };
+    enum class Phase { Idle, Press, Release, Back, Through, Done, Stance, Ease };
     static Phase phase = Phase::Idle;
     static Clock::time_point start;
     static Pulse current{};
@@ -797,6 +858,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     static float side = 0;                                 // the stick off straight in the downswing (-1..1)
     static float curve = 0;                                // back diagonally and through the opposite way (-1..1)
     static float follow = 0.15f, ramp = 0;                 // the follow-through held, the stick's time to go back
+    static bool tapped = false, putt = false, marked = false, topped = false;  // the second Space's swing
     static float boost_at = -1, boost_n = 0;               // an analog button tapped in the backswing, how often
     const auto now = Clock::now();
     const float t = std::chrono::duration<float>(now - start).count();
@@ -882,21 +944,13 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
                 // golfers get there at 0.8 to 0.85 s with every club measured (the ball followed in the tutorial: 3 wood,
                 // 7, 9 and pitching wedge), and holding much past it loses a little again. Distance is not in step
                 // with the time: a 140 yard wedge goes 30 yards at 0.25 s, 56 at 0.35, 86 at 0.5, 128 at 0.7, 145 at 0.85.
-                static constexpr float kPower[] = {0.f, 0.21f, 0.40f, 0.61f, 0.91f, 1.f};
-                static constexpr float kHeld[] = {0.15f, 0.25f, 0.35f, 0.50f, 0.70f, 0.85f};
                 bool putter;
                 {
                     std::lock_guard hl(g_lock);
                     putter = Has(g_hud.club, "PUTTER");
                 }
                 is_putter = putter;
-                if (putter) {  // a putt rolls to the target on a full stroke, however long past the top (0.6 s: half way)
-                    power = 1, back_s = 0.9f;
-                } else {
-                    int i = 1;
-                    while (i < 5 && power > kPower[i]) i++;
-                    back_s = kHeld[i - 1] + (kHeld[i] - kHeld[i - 1]) * (power - kPower[i - 1]) / (kPower[i] - kPower[i - 1]);
-                }
+                back_s = 0;  // a putt rolls to the target on a full stroke, however long past the top (0.6 s: half way)
             }
             fwd_s = 0.f, depth = 1.f, side = 0, follow = 0.15f, ramp = 0, boost_at = -1, boost_n = 0;
             {
@@ -912,6 +966,11 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
                     if (std::fscanf(f, "%f %f %f %f %f %f %f %f", &back_s, &fwd_s, &depth, &side, &follow, &ramp, &boost_at, &boost_n) < 2) back_s = 0.8f, fwd_s = 0.f;
                     std::fclose(f);
                 }
+            tapped = back_s <= 0;  // the second Space ends the backswing
+            putt = is_putter, marked = power >= 1, topped = false;
+            if (tapped) back_s = kSwingLimit;
+            g_down_go = false, g_swinging = true;
+            g_tone.Open();
             ShotStart();
             phase = Phase::Back;
             start = now;
@@ -960,8 +1019,23 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         break;
     case Phase::Back: {
         static int dumps = 0;  // TEMP: guest RAM at the top of the backswing and after the stroke
-        if (t >= back_s) {
+        const float p = PowerAt(t, putt);
+        g_tone.hz = tapped ? 260.f * std::pow(3.f, p) : 0.f;
+        if (tapped && !marked && p >= power) marked = true, g_tone.ding = 1;
+        if (tapped && !topped && p >= 1) topped = true, g_tone.ding = 2;
+        if (tapped && !g_down_go && t >= back_s) {  // no second tap: the stick eased home, which is no stroke
+            g_tone.hz = 0;
+            phase = Phase::Ease, start = now;
+            AccessSay("no swing");
+            break;
+        }
+        if (tapped ? g_down_go : t >= back_s) {
+            g_tone.hz = 0;
             phase = Phase::Through, start = now;
+            if (tapped) {
+                AccessSay(std::to_string(static_cast<int>(std::lround(p * 100))) + " percent");
+                if (g_dump) std::fprintf(stderr, "[ACCESS] golf: down after %.3f s, %.0f%%\n", t, p * 100);
+            }
             AccessScanDump(++dumps, "top");
         }
         break;
@@ -969,9 +1043,13 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     case Phase::Through:
         if (t >= fwd_s + follow) phase = Phase::Done, start = now;
         break;
+    case Phase::Ease:
+        if (t >= 0.8f) phase = Phase::Idle, g_swinging = false, g_shot_out = false;
+        break;
     case Phase::Done:
         if (t >= 1.0f) {
             phase = Phase::Idle;
+            g_swinging = false;
             static int after = 0;
             AccessScanDump(++after, "after");
         }
@@ -994,6 +1072,11 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         ly = static_cast<int16_t>(-32767.f * depth * (ramp > 0 ? std::min(1.f, tt / ramp) : 1.f));
         lx = static_cast<int16_t>(32767.f * curve);
         if (boost_at >= 0 && tt < boost_n * 0.1f && std::fmod(tt, 0.1f) < 0.05f) analog[static_cast<int>(boost_at) & 7] = 255;
+        changed = true;
+        break;
+    case Phase::Ease:
+        ly = static_cast<int16_t>(-32767.f * std::max(0.f, 1.f - tt / 0.6f));
+        lx = static_cast<int16_t>(32767.f * curve * std::max(0.f, 1.f - tt / 0.6f));
         changed = true;
         break;
     case Phase::Through: {
