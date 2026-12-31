@@ -190,8 +190,9 @@ bool IsHud(const std::string& t, float x, float y) {
 }
 
 void Putting(const Hud& h);  // below
+void Aiming(const Hud& h);
 void ShotEnd();
-std::atomic<bool> g_stance_reset{false};
+std::atomic<bool> g_stance_reset{false}, g_aim_reset{false};
 
 bool Frame(const std::vector<HudText>& texts) {
     if (!GolfOn()) return false;
@@ -220,7 +221,7 @@ bool Frame(const std::vector<HudText>& texts) {
         return false;
     }
     const bool fresh = g_hud_frames.exchange(0) > 30;  // came back after a shot or a menu
-    if (fresh) ShotEnd(), g_stance_reset = true;  // each shot starts with the ball in the middle
+    if (fresh) ShotEnd(), g_stance_reset = true, g_aim_reset = true;  // each shot starts with the ball in the middle
     g_hud_up = true;
     Hud h = now;
     if (fresh) h.read.clear();  // a new lie: the caddy reads it again
@@ -265,6 +266,7 @@ bool Frame(const std::vector<HudText>& texts) {
             g_hud = now;
         }
         Putting(now);
+        Aiming(now);
         return true;
     }
     std::unique_lock lk(g_lock);
@@ -289,6 +291,7 @@ bool Frame(const std::vector<HudText>& texts) {
                              now.par.c_str(), now.aim.c_str());
     lk.unlock();
     Putting(now);
+    Aiming(now);
     return true;
 }
 
@@ -456,6 +459,36 @@ void Putting(const Hud& h) {
     }
 }
 
+// Each frame before a full shot: says how far the aim has been moved from where the game set it, once it settles
+void Aiming(const Hud& h) {
+    static Vec ball{}, base{}, prev{};
+    static int still = 0;
+    static bool have = false;
+    static int said = 0;
+    if (Has(h.club, "PUTTER") || h.club.empty()) {
+        have = false;
+        return;
+    }
+    const Vec b = Guest(kBallAt), t = Guest(kTargetAt);
+    for (float f : {b.x, b.z, t.x, t.z})
+        if (!std::isfinite(f) || std::fabs(f) > 5000) return;
+    still = std::hypot(t.x - prev.x, t.z - prev.z) < 0.01f ? still + 1 : 0;
+    prev = t;
+    if (still < 15) return;
+    if (!have || g_aim_reset.exchange(false) || std::hypot(b.x - ball.x, b.z - ball.z) > 0.5f) {
+        have = true, ball = b, base = t, said = 0;
+        return;
+    }
+    // the turn from the first aim, as yards sideways at the target's distance (a change of club moves it along the line)
+    const float ax = base.x - b.x, az = base.z - b.z, tx = t.x - b.x, tz = t.z - b.z;
+    const float al = std::hypot(ax, az), tl = std::hypot(tx, tz);
+    if (al < 1 || tl < 1) return;
+    const int off = static_cast<int>(std::lround((ax * tz - az * tx) / al));
+    if (off == said) return;
+    said = off;
+    AccessSay(off == 0 ? std::string("aim straight") : "aim " + std::to_string(std::abs(off)) + (std::abs(off) == 1 ? " yard " : " yards ") + (off > 0 ? "right" : "left"));
+}
+
 bool HudUp() { return GolfOn() && g_hud_up.load(); }
 
 // ---- the controls ---------------------------------------------------------------------------------------------
@@ -471,6 +504,7 @@ std::mutex g_in;  // the keys' and mouse's thread and the poll's
 std::deque<Pulse> g_pulses;
 int g_power = 100;            // percent, from the number keys
 bool g_swing_go = false;      // Space pressed
+int g_shape = 0;              // the next full shot's curve: -1 a draw (left), 1 a fade (right)
 int g_stance = 0;             // where the ball is in the stance: 0 middle, 1 forward (high), 2 back (low)
 int g_stance_go = 0;          // presses of E waiting
 int g_to_putter = 0;          // presses of club down left to reach the putter
@@ -545,9 +579,11 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     switch (key) {
     // The keyboard pad's sticks (keyboard.c): with a shot in hand a stray W or S would be a stroke at the ball. They
     // come back once it is hit (spin in the air), and in the menus.
-    case SDLK_W: case SDLK_A: case SDLK_S: case SDLK_D: case SDLK_J: case SDLK_K: case SDLK_L:
+    case SDLK_W: case SDLK_S: case SDLK_J: case SDLK_K: case SDLK_L:
     case SDLK_KP_2: case SDLK_KP_4: case SDLK_KP_6: case SDLK_KP_8:
         return down;  // (a release always goes through: one held since the ball was in the air would stay down)
+    case SDLK_A: case SDLK_D:  // a draw, a fade
+        break;
     case SDLK_E:  // the ball's place in the stance; its game panel left open by a bare press of Black eats the swing
         if (Has([] { std::lock_guard hl(g_lock); return g_hud.club; }(), "PUTTER")) return false;
         break;
@@ -567,6 +603,15 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
     }
     switch (key) {
     case SDLK_SPACE: g_swing_go = true; break;
+    case SDLK_A: case SDLK_D: {
+        {
+            std::lock_guard hl(g_lock);
+            if (Has(g_hud.club, "PUTTER")) break;
+        }
+        g_shape = std::clamp(g_shape + (key == SDLK_A ? -1 : 1), -1, 1);
+        Say(g_shape < 0 ? "draw, curves left" : g_shape > 0 ? "fade, curves right" : "straight");
+        break;
+    }
     case SDLK_E: g_stance_go = std::min(g_stance_go + 1, 2); break;
     case SDLK_COMMA: Push(kDpadDown); break;
     case SDLK_PERIOD: Push(kDpadUp); break;
@@ -657,6 +702,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
     static float power = 1;
     static float back_s = 0.8f, fwd_s = 0.f, depth = 1.f;  // this swing's time held back and its downswing
     static float side = 0;                                 // the stick off straight in the downswing (-1..1)
+    static float curve = 0;                                // back diagonally and through the opposite way (-1..1)
     static float follow = 0.15f, ramp = 0;                 // the follow-through held, the stick's time to go back
     static float boost_at = -1, boost_n = 0;               // TEST: an analog button tapped in the backswing, how often
     const auto now = Clock::now();
@@ -683,7 +729,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         g_to_putter = 0;
         g_stance_go = 0;
     }
-    if (g_stance_reset.exchange(false)) g_stance = 0;
+    if (g_stance_reset.exchange(false)) g_stance = g_shape = 0;
     // the mouse swing: the stick follows the mouse while the left button is held
     if (g_mouse_swing) {
         float y = -g_mouse_y / kMouseFull, x = g_mouse_x / kMouseFull;
@@ -722,6 +768,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         if (g_swing_go && HudUp()) {
             g_swing_go = false;
             power = g_power / 100.f;
+            bool is_putter = false;
             {   // The stick held back until the club reaches the top gives full power, let go sooner less. The game's
                 // golfers get there at 0.8 to 0.85 s with every club measured (the ball followed in the tutorial: 3 wood,
                 // 7, 9 and pitching wedge), and holding much past it loses a little again. Distance is not in step
@@ -733,6 +780,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
                     std::lock_guard hl(g_lock);
                     putter = Has(g_hud.club, "PUTTER");
                 }
+                is_putter = putter;
                 if (putter) {  // a putt rolls to the target on a full stroke, however long past the top (0.6 s: half way)
                     power = 1, back_s = 0.9f;
                 } else {
@@ -746,6 +794,8 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
                 std::lock_guard hl(g_lock);
                 HumanError(back_s, side, Has(g_hud.club, "PUTTER"));
             }
+            static const float amount = [] { const char* v = std::getenv("TW05_CURVE"); return v ? std::strtof(v, nullptr) : 0.6f; }();
+            curve = is_putter ? 0.f : g_shape * amount;
             if (const char* path = std::getenv("TW05_SWING_FILE"))  // test runs: "back fwd depth side"
                 if (std::FILE* f = std::fopen(path, "rb")) {
                     depth = 1.f, side = 0;
@@ -825,14 +875,14 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         break;
     case Phase::Back:
         ly = static_cast<int16_t>(-32767.f * depth * (ramp > 0 ? std::min(1.f, tt / ramp) : 1.f));
-        lx = 0;
+        lx = static_cast<int16_t>(32767.f * curve);
         if (boost_at >= 0 && tt < boost_n * 0.1f && std::fmod(tt, 0.1f) < 0.05f) analog[static_cast<int>(boost_at) & 7] = 255;
         changed = true;
         break;
     case Phase::Through: {
         const float f = fwd_s > 0 ? std::min(1.f, tt / fwd_s) : 1.f;
         ly = static_cast<int16_t>(32767.f * (-1.f + 2.f * f));
-        lx = static_cast<int16_t>(32767.f * std::clamp(side, -1.f, 1.f));
+        lx = static_cast<int16_t>(32767.f * std::clamp(side - curve, -1.f, 1.f));
         changed = true;
         break;
     }
