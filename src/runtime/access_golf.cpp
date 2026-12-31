@@ -737,6 +737,7 @@ int g_stance = 0;             // where the ball is in the stance, the three plac
 int g_stance_step = 0;        // open the panel, the player moves the ball, close it, let go
 bool g_stance_open = false;   // up, down or E: open the panel
 bool g_stance_lock = false;   // E with it open: lock the ball there
+constexpr int kPutterPresses = 20;
 int g_to_putter = 0;          // presses of club down left to reach the putter
 bool g_mouse_swing = false;   // left button held on a course
 float g_mouse_y = 0, g_mouse_x = 0;
@@ -760,7 +761,8 @@ void Say(const std::string& s) { AccessSay(s); }
 void OnWheel(float dy) {
     if (!GolfOn() || dy == 0 || access_typing::Open()) return;
     std::lock_guard lk(g_in);
-    Push(dy > 0 ? kDpadUp : kDpadDown);  // club up / down, or up and down a menu
+    if (HudUp()) Push(0, dy > 0 ? kRTrig : kLTrig);  // club up / down
+    else Push(dy > 0 ? kDpadUp : kDpadDown);         // up and down a menu
 }
 
 void OnMouseButton(int button, bool down) {
@@ -898,13 +900,15 @@ bool OnKey(int key, bool down, bool repeat, uint16_t mods) {
         break;
     }
     case SDLK_V: g_pulses.push_back({0, kWhite, 1.8f}); g_vision_asked = true; break;
-    case SDLK_COMMA: Push(kDpadDown); break;
-    case SDLK_PERIOD: Push(kDpadUp); break;
+    // The triggers are the game's club buttons. (Its d-pad moves the target nearer or further, and the club only follows
+    // once the target is out of its reach: a tap there changed nothing most of the time.)
+    case SDLK_COMMA: Push(0, kLTrig); break;
+    case SDLK_PERIOD: Push(0, kRTrig); break;
     case SDLK_LEFTBRACKET: Push(0, kX); break;
     case SDLK_RIGHTBRACKET: Push(0, kY); break;
     case SDLK_SLASH: {
         std::lock_guard hl(g_lock);
-        if (IsClub(g_hud.club) && !Has(g_hud.club, "PUTTER")) g_to_putter = 16;
+        if (IsClub(g_hud.club) && !Has(g_hud.club, "PUTTER")) g_to_putter = kPutterPresses;
         else Say("putter");
         break;
     }
@@ -1249,11 +1253,15 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
                 std::lock_guard hl(g_lock);
                 club = g_hud.club;
             }
-            if (Has(club, "PUTTER") || !HudUp()) {
+            static std::string from;  // once round the bag without one: too far from the green for the game to offer it
+            if (g_to_putter == kPutterPresses) from = club;
+            const bool round = g_to_putter < kPutterPresses - 1 && club == from;
+            if (Has(club, "PUTTER") || !HudUp() || round) {
                 g_to_putter = 0;
+                if (round) AccessSay("no putter here");
             } else {
                 g_to_putter--;
-                current = {kDpadDown, -1};
+                current = {0, kLTrig};
                 phase = Phase::Press;
                 start = now;
             }
@@ -1287,7 +1295,7 @@ void Drive(uint16_t& buttons, uint8_t (&analog)[8], int16_t& lx, int16_t& ly, bo
         if (t >= current.held) phase = Phase::Release, start = now;
         break;
     case Phase::Release:
-        if (t >= (g_to_putter > 0 ? 0.25f : 0.06f)) phase = Phase::Idle;
+        if (t >= (g_to_putter > 0 ? 0.35f : 0.06f)) phase = Phase::Idle;
         break;
     case Phase::Back: {
         static int dumps = 0;  // TEMP: guest RAM at the top of the backswing and after the stroke
